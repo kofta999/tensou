@@ -608,3 +608,65 @@ async fn test_small_files_mtime_and_integrity() -> anyhow::Result<()> {
     server_handle.abort();
     Ok(())
 }
+
+/// Regression test (P0): `Sender::flatten()` must key `remote_large_file_states` by `FileId`,
+/// not Vec position, when small files precede large files in the manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+
+    let small_path = source_dir.path().join("0_small.txt");
+    let large1_path = source_dir.path().join("1_large.bin");
+    let large2_path = source_dir.path().join("2_large.bin");
+
+    std::fs::write(&small_path, b"tiny")?;
+    std::fs::write(&large1_path, vec![0x11u8; 12 * 1024 * 1024])?;
+    std::fs::write(&large2_path, vec![0x22u8; 8 * 1024 * 1024])?;
+
+    // Pre-populate 2_large.bin in dest_dir with matching size & mtime so Sync skips it
+    let dest_large2 = dest_dir.path().join("2_large.bin");
+    std::fs::copy(&large2_path, &dest_large2)?;
+    let src_mtime = std::fs::metadata(&large2_path)?.modified()?;
+    std::fs::File::open(&dest_large2)?.set_modified(src_mtime)?;
+
+    let config = Arc::new(Mutex::new(Config {
+        target_dir: dest_dir.path().to_path_buf(),
+        transfer_mode: tensou_core::protocol::TransferMode::Sync,
+        ..Default::default()
+    }));
+
+    let (addr, server_handle) =
+        spawn_daemon(config, Arc::new(AutoAccept), Arc::new(TestObserver)).await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(&[small_path, large1_path.clone(), large2_path]),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let dest_large1 = dest_dir.path().join("1_large.bin");
+    assert!(
+        dest_large1.exists(),
+        "1_large.bin should be committed to destination"
+    );
+    assert!(
+        file_diff::diff(large1_path.to_str().unwrap(), dest_large1.to_str().unwrap()),
+        "1_large.bin content must match source"
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+

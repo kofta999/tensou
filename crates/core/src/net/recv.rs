@@ -381,16 +381,18 @@ impl PendingTransfer {
 
                 staging.clone().prepare_destination(&instructions).await?;
 
-                let (total_remaining_size, total_full_size, large_file_states) = instructions
-                    .iter()
-                    .fold((0, 0, Vec::new()), |(remaining, full, mut states), ins| {
-                        states.push(&ins.state);
-                        (
-                            remaining + ins.remaining_bytes,
-                            full + ins.metadata.size,
-                            states,
-                        )
-                    });
+                let (total_remaining_size, total_full_size, large_file_states) =
+                    instructions.iter().fold(
+                        (0, 0, HashMap::new()),
+                        |(remaining, full, mut states), ins| {
+                            states.insert(ins.metadata.file_id, &ins.state);
+                            (
+                                remaining + ins.remaining_bytes,
+                                full + ins.metadata.size,
+                                states,
+                            )
+                        },
+                    );
 
                 if !Self::is_space_available(total_remaining_size, target_dir).await {
                     let _ = staging.cleanup();

@@ -25,7 +25,7 @@ pub struct Sender {
     connection_manager: ConnectionManager,
     sessions: HashMap<FileId, Arc<SendSession>>,
     small_files_paths: HashMap<FileId, PathBuf>,
-    remote_large_file_states: Vec<State>,
+    remote_large_file_states: HashMap<FileId, State>,
     remote_small_files_state: State,
     request: TransferRequest,
     pub transfer_id: Uuid,
@@ -110,7 +110,7 @@ impl Sender {
 
         log::info!("Transfer accepted. Reading remote states...");
         let buf = recv.read_to_end(MAX_REQUEST_SIZE as usize).await?;
-        let (remote_large_file_states, remote_small_files_state): (Vec<State>, State) =
+        let (remote_large_file_states, remote_small_files_state): (HashMap<FileId, State>, State) =
             rmp_serde::from_slice(&buf)?;
         log::debug!("Successfully loaded remote transfer state.");
 
@@ -345,7 +345,7 @@ impl Sender {
     }
 
     /// Re-sends the stored TransferRequest (same UUID) and reads fresh bitvec from receiver.
-    async fn resend_manifest(&self) -> anyhow::Result<(Vec<State>, State)> {
+    async fn resend_manifest(&self) -> anyhow::Result<(HashMap<FileId, State>, State)> {
         let (mut send, mut recv) = self.connection_manager.open_bi().await?;
         let buf = rmp_serde::to_vec(&self.request)?;
         send.write_all(&buf).await?;
@@ -368,7 +368,7 @@ impl Sender {
             for chunk_idx in 0..session.get_total_chunks() {
                 if self
                     .remote_large_file_states
-                    .get(*file_id)
+                    .get(file_id)
                     .and_then(|s| s.0.get(chunk_idx))
                     .is_some_and(|v| *v)
                 {
