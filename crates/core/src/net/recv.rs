@@ -574,10 +574,24 @@ impl Receiver {
         let chunk_count: usize = rmp_serde::from_slice(&buf)?;
         log::info!("Receiver: expects to receive {} chunks", chunk_count);
 
+        let mut first_error: Option<anyhow::Error> = None;
+
         for _ in 0..chunk_count {
-            let mut chunk_stream = self.connection.accept_uni().await?;
+            let mut chunk_stream = match self.connection.accept_uni().await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    first_error = Some(e.into());
+                    break;
+                }
+            };
             let sessions_clone = self.sessions.clone();
-            let permit = semaphore.clone().acquire_owned().await?;
+            let permit = match semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    first_error = Some(e.into());
+                    break;
+                }
+            };
             let cancel_clone = cancel_token.clone();
 
             join_set.spawn(async move {
@@ -608,8 +622,6 @@ impl Receiver {
                 anyhow::Ok(())
             });
         }
-
-        let mut first_error: Option<anyhow::Error> = None;
 
         // Handle Network errors
         while let Some(res) = join_set.join_next().await {
