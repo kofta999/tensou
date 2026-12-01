@@ -11,6 +11,8 @@ pub const SMALL_FILES_CHANNEL_CAPACITY: usize = 64;
 pub const SMALL_FILES_NETWORK_BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
 pub const SMALL_FILES_MAX_CONCURRENT_READS: usize = 16;
 pub const CONNECTION_CLOSED_CHECK_TIMEOUT_MS: u64 = 200;
+/// Size + Modified
+pub const STATE_HEADER_LEN: usize = 16;
 
 // According to the robot:
 // This tells the sender "you can have up to 8 MB of unacknowledged data in flight." On a LAN with ~0.1ms RTT, you only need:

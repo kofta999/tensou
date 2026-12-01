@@ -125,6 +125,14 @@ mod tests {
         assert!(ins.state.0.not_any());
     }
 
+    fn make_state_bytes(size: u64, modified: u64, raw: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16 + raw.len());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&modified.to_le_bytes());
+        buf.extend_from_slice(raw);
+        buf
+    }
+
     /// Verifies that load_state_from_disk restores bitvec states and sizes for resuming.
     #[test]
     fn job_instruction_load_state_resumes_correctly() {
@@ -134,14 +142,14 @@ mod tests {
             relative_path: "".into(),
             size: 8,
             chunk_size: 4,
-            modified: 0,
+            modified: 123,
         };
         let mut ins = JobInstruction::new(m);
 
         let mut bv = bitvec![u8, Lsb0; 0; 2];
         bv.set(0, true);
         let state_file = dir.path().join("resume.state");
-        std::fs::write(&state_file, bv.as_raw_slice()).unwrap();
+        std::fs::write(&state_file, make_state_bytes(8, 123, bv.as_raw_slice())).unwrap();
 
         let final_file = dir.path().join("resume.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
@@ -165,21 +173,33 @@ mod tests {
             modified: 0,
         }; // Requires 4 chunks
 
-        // Test 1: Empty state file (0 bytes)
+        // Test 1: Empty state file (0 bytes) -> rejected as stale
         let mut ins = JobInstruction::new(m.clone());
         let state_file = dir.path().join("empty.state");
         std::fs::write(&state_file, []).unwrap();
         let final_file = dir.path().join("empty.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
             .unwrap();
+        assert!(!ins.is_resumed);
+        assert_eq!(ins.state.0.len(), 4);
+        assert!(ins.state.0.not_any());
+        assert!(!state_file.exists());
+
+        // Test 2: Valid header with truncated bitvec payload (0 bitvec bytes for 4 chunks)
+        let mut ins = JobInstruction::new(m.clone());
+        let state_file = dir.path().join("truncated_payload.state");
+        std::fs::write(&state_file, make_state_bytes(16, 0, &[])).unwrap();
+        let final_file = dir.path().join("truncated_payload.final");
+        ins.load_state_from_disk(&state_file, &final_file, false)
+            .unwrap();
         assert!(ins.is_resumed);
         assert_eq!(ins.state.0.len(), 4);
         assert!(ins.state.0.not_any());
 
-        // Test 2: Truncated state file (contains only 1 byte, but we expect 4 chunks)
+        // Test 3: Valid header with 1 bitvec byte
         let mut ins = JobInstruction::new(m);
         let state_file = dir.path().join("truncated.state");
-        std::fs::write(&state_file, [0b0000_0001]).unwrap(); // Lsb0 order: bit 0 is true, others false
+        std::fs::write(&state_file, make_state_bytes(16, 0, &[0b0000_0001])).unwrap(); // Lsb0 order: bit 0 is true, others false
         let final_file = dir.path().join("truncated.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
             .unwrap();

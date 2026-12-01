@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tensou_core::config::Config;
@@ -13,35 +13,84 @@ use uuid::Uuid;
 
 struct Fixture {
     name: &'static str,
-    size: u64,
-    count: u64,
-    chunk_size: u64,
+    large_size: u64,
+    large_count: u64,
+    small_size: u64,
+    small_count: u64,
 }
 
-const FIXTURES: &[Fixture] = &[
+impl Fixture {
+    fn total_bytes(&self) -> u64 {
+        self.large_size * self.large_count + self.small_size * self.small_count
+    }
+}
+
+const FAST_FIXTURES: &[Fixture] = &[
+    Fixture {
+        name: "256MB_Single",
+        large_size: 256 * 1024 * 1024,
+        large_count: 1,
+        small_size: 0,
+        small_count: 0,
+    },
+    Fixture {
+        name: "4KB_small_5K",
+        large_size: 0,
+        large_count: 0,
+        small_size: 4 * 1024,
+        small_count: 5_000,
+    },
+    Fixture {
+        name: "1MB_medium_250",
+        large_size: 1024 * 1024,
+        large_count: 250,
+        small_size: 0,
+        small_count: 0,
+    },
+    Fixture {
+        name: "mixed_realistic",
+        large_size: 64 * 1024 * 1024,
+        large_count: 4,
+        small_size: 4 * 1024,
+        small_count: 500,
+    },
+];
+
+const FULL_FIXTURES: &[Fixture] = &[
     Fixture {
         name: "1GB_Single",
-        chunk_size: 4 * 1024 * 1024,
-        count: 1,
-        size: 1024 * 1024 * 1024,
+        large_size: 1024 * 1024 * 1024,
+        large_count: 1,
+        small_size: 0,
+        small_count: 0,
     },
     Fixture {
         name: "4KB_small_10K",
-        chunk_size: 4 * 1024,
-        count: 10_000,
-        size: 4 * 1024,
+        large_size: 0,
+        large_count: 0,
+        small_size: 4 * 1024,
+        small_count: 10_000,
     },
     Fixture {
         name: "4KB_small_100K",
-        chunk_size: 4 * 1024,
-        count: 100_000,
-        size: 4 * 1024,
+        large_size: 0,
+        large_count: 0,
+        small_size: 4 * 1024,
+        small_count: 100_000,
     },
     Fixture {
         name: "1K_medium_1MB",
-        chunk_size: 1024 * 1024,
-        count: 1000,
-        size: 1024 * 1024,
+        large_size: 1024 * 1024,
+        large_count: 1000,
+        small_size: 0,
+        small_count: 0,
+    },
+    Fixture {
+        name: "mixed_realistic",
+        large_size: 100 * 1024 * 1024,
+        large_count: 10,
+        small_size: 4 * 1024,
+        small_count: 1_000,
     },
 ];
 
@@ -83,7 +132,8 @@ async fn spawn_daemon(
     consent: Arc<dyn TransferConsentHandler>,
     observer: Arc<dyn TransferObserver>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let daemon = ReceiverDaemon::new("127.0.0.1:0".parse().unwrap(), config).unwrap();
+    let daemon =
+        ReceiverDaemon::new_without_discovery("127.0.0.1:0".parse().unwrap(), config).unwrap();
     let addr = daemon.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         let (_tx, rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -91,25 +141,41 @@ async fn spawn_daemon(
             .run(consent, observer, CancellationToken::new(), rx)
             .await;
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
     (addr, handle)
 }
 
-fn create_test_file(path: &Path, size_bytes: u64, chunk_size: usize) {
+fn create_test_file(path: &Path, size_bytes: u64) {
     let mut file = std::fs::File::create(path).unwrap();
-    let chunk = vec![0xABu8; chunk_size];
+    let chunk_size = 4 * 1024 * 1024;
+    let chunk = vec![0xABu8; (size_bytes as usize).min(chunk_size)];
     let mut remaining = size_bytes;
 
     while remaining > 0 {
-        let to_write = (remaining as usize).min(chunk_size);
+        let to_write = (remaining as usize).min(chunk.len());
         file.write_all(&chunk[..to_write]).unwrap();
         remaining -= to_write as u64;
     }
     file.flush().unwrap();
 }
 
+fn make_tempdir(base: Option<&PathBuf>) -> tempfile::TempDir {
+    match base {
+        Some(dir) => tempfile::tempdir_in(dir).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    }
+}
+
 fn benchmark_transfer(c: &mut Criterion) {
     let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let use_full = std::env::var("TENSOU_BENCH_FULL").is_ok_and(|v| v == "1");
+    let bench_dir = std::env::var("TENSOU_BENCH_DIR").ok().map(PathBuf::from);
+    let fixtures = if use_full {
+        FULL_FIXTURES
+    } else {
+        FAST_FIXTURES
+    };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -119,24 +185,37 @@ fn benchmark_transfer(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("transfer");
     group.sample_size(10);
-    group.measurement_time(std::time::Duration::from_secs(60));
+    group.warm_up_time(std::time::Duration::from_secs(1));
+    group.measurement_time(std::time::Duration::from_secs(if use_full {
+        60
+    } else {
+        10
+    }));
 
-    for fixture in FIXTURES {
-        let source_dir = tempfile::tempdir().unwrap();
+    for fixture in fixtures {
+        let source_dir = make_tempdir(bench_dir.as_ref());
 
-        for i in 0..fixture.count {
-            let source_path = source_dir.path().join(format!("{i}_{}.bin", fixture.name));
-            create_test_file(&source_path, fixture.size, fixture.chunk_size as usize);
+        for i in 0..fixture.large_count {
+            let source_path = source_dir
+                .path()
+                .join(format!("large_{i}_{}.bin", fixture.name));
+            create_test_file(&source_path, fixture.large_size);
+        }
+        for i in 0..fixture.small_count {
+            let source_path = source_dir
+                .path()
+                .join(format!("small_{i}_{}.bin", fixture.name));
+            create_test_file(&source_path, fixture.small_size);
         }
 
-        group.throughput(Throughput::Bytes(fixture.count * fixture.size));
+        group.throughput(Throughput::Bytes(fixture.total_bytes()));
 
         group.bench_function(fixture.name, |b| {
             b.iter_custom(|iters| {
                 let mut total_duration = std::time::Duration::ZERO;
 
                 for _ in 0..iters {
-                    let dest_dir = tempfile::tempdir().unwrap();
+                    let dest_dir = make_tempdir(bench_dir.as_ref());
                     let (addr, server_handle) = rt.block_on(spawn_daemon(
                         make_config(dest_dir.path()),
                         Arc::new(AutoAccept),
@@ -181,11 +260,13 @@ fn benchmark_disk_baseline(c: &mut Criterion) {
     let data = vec![0xABu8; 4096];
     let mut group = c.benchmark_group("disk_baseline");
     group.sample_size(10);
+    group.warm_up_time(std::time::Duration::from_secs(1));
+    group.measurement_time(std::time::Duration::from_secs(5));
 
-    group.bench_function("10K_raw_creates_tmpfs", |b| {
+    group.bench_function("5K_raw_creates_tmpfs", |b| {
         b.iter(|| {
             let dir = tempfile::tempdir().unwrap();
-            for i in 0..10_000u64 {
+            for i in 0..5_000u64 {
                 let path = dir.path().join(format!("file_{i}.bin"));
                 std::fs::write(&path, &data).unwrap();
             }

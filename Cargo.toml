@@ -1,12 +1,7 @@
 [workspace]
-members = [
-    "crates/core",
-    "crates/cli",
-    "crates/gui"
-]
+members = ["crates/core", "crates/cli", "crates/gui"]
 
 [workspace.package]
-version = "0.1.0"
 edition = "2024"
 authors = ["kofta999"]
 description = "A fast and secure file transfer tool."
@@ -33,8 +28,8 @@ tensou-gui = { path = "crates/gui" }
 
 [dependencies]
 tensou-core = { workspace = true }
-tensou-cli = { workspace = true }
-tensou-gui = { workspace = true }
+tensou-cli = { workspace = true, default-features = false }
+tensou-gui = { workspace = true, optional = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 rustls = { workspace = true }
@@ -54,11 +49,11 @@ build = "build.rs"
 winresource = "0.1.19"
 
 [profile.release]
-opt-level = "z"      # Optimize for size
-lto = true          # Enable Link-Time Optimization (LTO)
-codegen-units = 1   # Limit to 1 codegen unit to enable full LTO optimizations
+opt-level = 3
+lto = true        # Enable Link-Time Optimization (LTO)
+codegen-units = 1 # Limit to 1 codegen unit to enable full LTO optimizations
 # panic = "abort"     # Remove unwinding information (reduces binary size)
-strip = true        # Automatically strip debug symbols from binary
+strip = true # Automatically strip debug symbols from binary
 
 [package.metadata.packager]
 product-name = "Tensou"
@@ -73,6 +68,6 @@ binaries-dir = "target/release"
 formats = ["appimage"]
 icons = ["assets/icon.png"]
 
-[[package.metadata.packager.binaries]]
-main = true
-path = "tensou"
+[features]
+default = ["gui"]
+gui = ["dep:tensou-gui", "tensou-cli/gui"]

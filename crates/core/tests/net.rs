@@ -56,6 +56,29 @@ fn make_sender_info() -> SenderInfo {
 struct TestObserver;
 impl TransferObserver for TestObserver {}
 
+struct SignalObserver {
+    done_tx: tokio::sync::mpsc::UnboundedSender<Result<(), tensou_core::protocol::TransferError>>,
+}
+impl TransferObserver for SignalObserver {
+    fn on_transfer_complete(&self, _transfer_id: Uuid) {
+        let _ = self.done_tx.send(Ok(()));
+    }
+
+    fn on_transfer_failed(&self, _transfer_id: Uuid, error: &tensou_core::protocol::TransferError) {
+        let _ = self.done_tx.send(Err(error.clone()));
+    }
+}
+
+async fn wait_for_receiver(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Result<(), tensou_core::protocol::TransferError>>,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("Receiver did not finish within 15s"))?
+        .ok_or_else(|| anyhow::anyhow!("Receiver signal channel closed"))?
+        .map_err(|e| anyhow::anyhow!("Receiver transfer failed: {e}"))
+}
+
 fn make_config(dest: &std::path::Path, overwrite: bool) -> Arc<Mutex<Config>> {
     let mode = if overwrite {
         tensou_core::protocol::TransferMode::Overwrite
@@ -74,7 +97,8 @@ async fn spawn_daemon(
     consent: Arc<dyn TransferConsentHandler>,
     observer: Arc<dyn TransferObserver>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let daemon = ReceiverDaemon::new("127.0.0.1:0".parse().unwrap(), config).unwrap();
+    let daemon =
+        ReceiverDaemon::new_without_discovery("127.0.0.1:0".parse().unwrap(), config).unwrap();
     let addr = daemon.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         let (_tx, rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -82,8 +106,7 @@ async fn spawn_daemon(
             .run(consent, observer, CancellationToken::new(), rx)
             .await;
     });
-    // Give the server a moment to start listening
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
     (addr, handle)
 }
 
@@ -100,10 +123,11 @@ async fn test_full_network_transfer() -> anyhow::Result<()> {
     rand::rng().fill_bytes(&mut buffer);
     std::fs::write(&source_path, &buffer)?;
 
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
     let (addr, server_handle) = spawn_daemon(
         make_config(dest_dir.path(), true),
         Arc::new(AutoAccept),
-        Arc::new(TestObserver),
+        Arc::new(SignalObserver { done_tx }),
     )
     .await;
 
@@ -119,7 +143,7 @@ async fn test_full_network_transfer() -> anyhow::Result<()> {
     client
         .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
         .await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_receiver(&mut done_rx).await?;
 
     assert!(file_diff::diff(
         source_path.to_str().unwrap(),
@@ -152,10 +176,11 @@ async fn test_unique_naming_transfer() -> anyhow::Result<()> {
     let source_path_2_named_same = source_dir_2.path().join("source.bin");
     std::fs::copy(&source_path_2, &source_path_2_named_same)?;
 
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
     let (addr, server_handle) = spawn_daemon(
         make_config(dest_dir.path(), false),
         Arc::new(AutoAccept),
-        Arc::new(TestObserver),
+        Arc::new(SignalObserver { done_tx }),
     )
     .await;
 
@@ -171,7 +196,7 @@ async fn test_unique_naming_transfer() -> anyhow::Result<()> {
     client_1
         .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
         .await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_receiver(&mut done_rx).await?;
 
     let mut client_2 = Sender::connect(
         addr,
@@ -185,7 +210,7 @@ async fn test_unique_naming_transfer() -> anyhow::Result<()> {
     client_2
         .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
         .await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_receiver(&mut done_rx).await?;
 
     assert!(file_diff::diff(
         source_path_1.to_str().unwrap(),
@@ -248,10 +273,11 @@ async fn test_directory_transfer() -> anyhow::Result<()> {
     std::fs::write(job_dir.join("a.txt"), b"file A contents")?;
     std::fs::write(job_dir.join("nested/b.txt"), b"file B in nested dir")?;
 
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
     let (addr, server_handle) = spawn_daemon(
         make_config(dest_dir.path(), true),
         Arc::new(AutoAccept),
-        Arc::new(TestObserver),
+        Arc::new(SignalObserver { done_tx }),
     )
     .await;
 
@@ -267,7 +293,7 @@ async fn test_directory_transfer() -> anyhow::Result<()> {
     client
         .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
         .await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_receiver(&mut done_rx).await?;
 
     let received_job = dest_dir.path().join("job");
 
@@ -299,15 +325,22 @@ async fn test_sender_cancel_leaves_partial_files() -> anyhow::Result<()> {
     let source_path = source_dir.path().join("big.bin");
     std::fs::write(&source_path, vec![0xBBu8; 20 * 1024 * 1024])?;
 
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
     let (addr, server_handle) = spawn_daemon(
         make_config(dest_dir.path(), true),
         Arc::new(AutoAccept),
-        Arc::new(TestObserver),
+        Arc::new(SignalObserver { done_tx }),
     )
     .await;
 
+    struct CancelAfterFirstChunk(CancellationToken);
+    impl TransferObserver for CancelAfterFirstChunk {
+        fn on_chunk_transferred(&self, _id: Uuid, _bytes: u64) {
+            self.0.cancel();
+        }
+    }
+
     let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
     let mut client = Sender::connect(
         addr,
         SendType::Files(&[source_path]),
@@ -318,15 +351,13 @@ async fn test_sender_cancel_leaves_partial_files() -> anyhow::Result<()> {
     .await?
     .unwrap();
 
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancel_clone.cancel();
-    });
-
     let _ = client
-        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .process_chunks(
+            Arc::new(CancelAfterFirstChunk(cancel)),
+            Arc::new(AtomicBool::new(false)),
+        )
         .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), done_rx.recv()).await?;
 
     let staging_dir = dest_dir.path().join(".tensou");
     assert!(
@@ -349,22 +380,39 @@ async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
     std::fs::write(&source_path, vec![0xCCu8; 20 * 1024 * 1024])?;
 
     let parent_cancel = CancellationToken::new();
-    let daemon = ReceiverDaemon::new("127.0.0.1:0".parse()?, make_config(dest_dir.path(), true))?;
+    let daemon = ReceiverDaemon::new_without_discovery(
+        "127.0.0.1:0".parse()?,
+        make_config(dest_dir.path(), true),
+    )?;
     let addr = daemon.local_addr()?;
     let parent_cancel_clone = parent_cancel.clone();
+
+    struct ReceiverCancelObserver {
+        cancel: CancellationToken,
+        done_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+    impl TransferObserver for ReceiverCancelObserver {
+        fn on_chunk_transferred(&self, _id: Uuid, _bytes: u64) {
+            self.cancel.cancel();
+        }
+        fn on_transfer_failed(&self, _id: Uuid, _err: &tensou_core::protocol::TransferError) {
+            let _ = self.done_tx.send(());
+        }
+    }
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let observer = Arc::new(ReceiverCancelObserver {
+        cancel: parent_cancel.clone(),
+        done_tx,
+    });
 
     let server_handle = tokio::spawn(async move {
         let (_tx, rx) = tokio::sync::mpsc::channel::<()>(1);
         daemon
-            .run(
-                Arc::new(AutoAccept),
-                Arc::new(TestObserver),
-                parent_cancel_clone,
-                rx,
-            )
+            .run(Arc::new(AutoAccept), observer, parent_cancel_clone, rx)
             .await;
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
 
     let mut client = Sender::connect(
         addr,
@@ -376,15 +424,10 @@ async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
     .await?
     .unwrap();
 
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        parent_cancel.cancel();
-    });
-
     let _ = client
         .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
         .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), done_rx.recv()).await?;
 
     let staging_dir = dest_dir.path().join(".tensou");
     assert!(
@@ -603,6 +646,335 @@ async fn test_small_files_mtime_and_integrity() -> anyhow::Result<()> {
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs(),
         1_700_000_000
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Regression test (P0): `Sender::flatten()` must key `remote_large_file_states` by `FileId`,
+/// not Vec position, when small files precede large files in the manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+
+    let small_path = source_dir.path().join("0_small.txt");
+    let large1_path = source_dir.path().join("1_large.bin");
+    let large2_path = source_dir.path().join("2_large.bin");
+
+    std::fs::write(&small_path, b"tiny")?;
+    std::fs::write(&large1_path, vec![0x11u8; 12 * 1024 * 1024])?;
+    std::fs::write(&large2_path, vec![0x22u8; 8 * 1024 * 1024])?;
+
+    // Pre-populate 2_large.bin in dest_dir with matching size & mtime so Sync skips it
+    let dest_large2 = dest_dir.path().join("2_large.bin");
+    std::fs::copy(&large2_path, &dest_large2)?;
+    let src_mtime = std::fs::metadata(&large2_path)?.modified()?;
+    std::fs::File::open(&dest_large2)?.set_modified(src_mtime)?;
+
+    let config = Arc::new(Mutex::new(Config {
+        target_dir: dest_dir.path().to_path_buf(),
+        transfer_mode: tensou_core::protocol::TransferMode::Sync,
+        ..Default::default()
+    }));
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        config,
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(&[small_path, large1_path.clone(), large2_path]),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    let dest_large1 = dest_dir.path().join("1_large.bin");
+    assert!(
+        dest_large1.exists(),
+        "1_large.bin should be committed to destination"
+    );
+    assert!(
+        file_diff::diff(large1_path.to_str().unwrap(), dest_large1.to_str().unwrap()),
+        "1_large.bin content must match source"
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Regression test (P0): Stale `.part`/`.state` files from an earlier transfer of a different
+/// file with the same name must not silently corrupt a new transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+
+    // Simulate a leftover partial transfer of an old 10MB file (0xAA)
+    let staging_dir = dest_dir.path().join(".tensou");
+    std::fs::create_dir_all(&staging_dir)?;
+    std::fs::write(
+        staging_dir.join("payload.bin.part"),
+        vec![0xAAu8; 10 * 1024 * 1024],
+    )?;
+    std::fs::write(staging_dir.join("payload.bin.state"), [0b0000_0001u8])?;
+
+    // Now send a completely different 10MB payload.bin (0xBB)
+    let source_path = source_dir.path().join("payload.bin");
+    std::fs::write(&source_path, vec![0xBBu8; 10 * 1024 * 1024])?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), false),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_path)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    let dest_path = dest_dir.path().join("payload.bin");
+    assert!(
+        dest_path.exists(),
+        "payload.bin should exist at destination"
+    );
+    assert!(
+        file_diff::diff(source_path.to_str().unwrap(), dest_path.to_str().unwrap()),
+        "Received payload.bin must match new source (0xBB), not stale .part bytes (0xAA)"
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_immediate_sync_completion_no_deadlock() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+
+    let small_path = source_dir.path().join("small.txt");
+    let large_path = source_dir.path().join("large.bin");
+    std::fs::write(&small_path, b"already synced small")?;
+    std::fs::write(&large_path, vec![0x55u8; 6 * 1024 * 1024])?;
+
+    for (src, name) in [(&small_path, "small.txt"), (&large_path, "large.bin")] {
+        let dst = dest_dir.path().join(name);
+        std::fs::copy(src, &dst)?;
+        let mtime = std::fs::metadata(src)?.modified()?;
+        std::fs::File::open(&dst)?.set_modified(mtime)?;
+    }
+
+    let config = Arc::new(Mutex::new(Config {
+        target_dir: dest_dir.path().to_path_buf(),
+        transfer_mode: tensou_core::protocol::TransferMode::Sync,
+        ..Default::default()
+    }));
+
+    let (addr, server_handle) =
+        spawn_daemon(config, Arc::new(AutoAccept), Arc::new(TestObserver)).await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(&[small_path.clone(), large_path.clone()]),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false))),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Immediate Sync completion deadlocked (>5s)"))??;
+
+    assert!(file_diff::diff(
+        large_path.to_str().unwrap(),
+        dest_dir.path().join("large.bin").to_str().unwrap()
+    ));
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Result<()> {
+    use tensou_core::protocol::TransferError;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let source_path = source_dir.path().join("abort.bin");
+    std::fs::write(&source_path, vec![0x77u8; 24 * 1024 * 1024])?;
+
+    struct FailureCaptureObserver {
+        tx: tokio::sync::mpsc::UnboundedSender<TransferError>,
+    }
+    impl TransferObserver for FailureCaptureObserver {
+        fn on_transfer_failed(&self, _id: Uuid, error: &TransferError) {
+            let _ = self.tx.send(error.clone());
+        }
+    }
+
+    let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(FailureCaptureObserver { tx: fail_tx }),
+    )
+    .await;
+
+    // Simulate a sudden abort deterministically after the first chunk is sent
+    struct AbortAfterFirstChunk {
+        conn: Mutex<Option<quinn::Connection>>,
+        cancel: CancellationToken,
+    }
+    impl TransferObserver for AbortAfterFirstChunk {
+        fn on_chunk_transferred(&self, _id: Uuid, _bytes: u64) {
+            if let Some(conn) = self.conn.lock().unwrap().take() {
+                conn.close(0u32.into(), b"SimulatedAbort");
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    let sender_cancel = CancellationToken::new();
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(&[source_path]),
+        make_sender_info(),
+        sender_cancel.clone(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    let abort_observer = Arc::new(AbortAfterFirstChunk {
+        conn: Mutex::new(Some(client.get_connection())),
+        cancel: sender_cancel,
+    });
+
+    let _ = client
+        .process_chunks(abort_observer, Arc::new(AtomicBool::new(true)))
+        .await;
+
+    let err = tokio::time::timeout(Duration::from_secs(15), fail_rx.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("Receiver did not report failure within 15s"))?
+        .ok_or_else(|| anyhow::anyhow!("Failure channel closed"))?;
+
+    assert_eq!(
+        err,
+        TransferError::ConnectionLoss,
+        "Aborted connection should be classified as ConnectionLoss, got: {:?}",
+        err
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let source_path = source_dir.path().join("pause_resume.bin");
+    let mut buf = vec![0u8; 24 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut buf);
+    std::fs::write(&source_path, &buf)?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    struct PauseAfterFirstChunk {
+        cancel: CancellationToken,
+        is_paused: Arc<AtomicBool>,
+    }
+    impl TransferObserver for PauseAfterFirstChunk {
+        fn on_chunk_transferred(&self, _id: Uuid, _bytes: u64) {
+            self.is_paused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cancel.cancel();
+        }
+    }
+
+    let transfer_id = Uuid::new_v4();
+
+    // Perform 5 rapid pause cycles, then let the 6th resume finish
+    for cycle in 0..6 {
+        let cancel = CancellationToken::new();
+        let is_paused = Arc::new(AtomicBool::new(false));
+        let mut client = Sender::connect(
+            addr,
+            SendType::Files(std::slice::from_ref(&source_path)),
+            make_sender_info(),
+            cancel.clone(),
+            transfer_id,
+        )
+        .await?
+        .unwrap();
+
+        if cycle < 5 {
+            let pause_obs = Arc::new(PauseAfterFirstChunk {
+                cancel,
+                is_paused: is_paused.clone(),
+            });
+            let _ = client.process_chunks(pause_obs, is_paused).await;
+            let _ = tokio::time::timeout(Duration::from_secs(60), done_rx.recv()).await?;
+        } else {
+            client
+                .process_chunks(Arc::new(TestObserver {}), is_paused)
+                .await?;
+            wait_for_receiver(&mut done_rx).await?;
+        }
+    }
+    let dest_path = dest_dir.path().join("pause_resume.bin");
+    assert!(dest_path.exists(), "Final file should exist after resume");
+    assert!(
+        file_diff::diff(source_path.to_str().unwrap(), dest_path.to_str().unwrap()),
+        "File must be byte-perfect after rapid pause/resume cycles"
     );
 
     server_handle.abort();

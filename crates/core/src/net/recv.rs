@@ -9,6 +9,7 @@ use crate::{
         self, ChunkHeader, TransferConsentHandler, TransferError, TransferMode, TransferObserver,
         TransferPayload, TransferRequest,
     },
+    util::is_safe_relative_path,
 };
 use mdns_sd::ServiceDaemon;
 use quinn::{Endpoint, ServerConfig, TransportConfig};
@@ -29,22 +30,39 @@ use uuid::Uuid;
 pub struct ReceiverDaemon {
     endpoint: quinn::Endpoint,
     config: Arc<Mutex<Config>>,
-    _discovery_daemon: Arc<Mutex<ServiceDaemon>>,
+    _discovery_daemon: Arc<Mutex<Option<ServiceDaemon>>>,
 }
 
 impl ReceiverDaemon {
     pub fn new(bind_addr: SocketAddr, config: Arc<Mutex<Config>>) -> anyhow::Result<Self> {
+        Self::new_with_discovery(bind_addr, config, true)
+    }
+
+    pub fn new_without_discovery(
+        bind_addr: SocketAddr,
+        config: Arc<Mutex<Config>>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_discovery(bind_addr, config, false)
+    }
+
+    fn new_with_discovery(
+        bind_addr: SocketAddr,
+        config: Arc<Mutex<Config>>,
+        enable_discovery: bool,
+    ) -> anyhow::Result<Self> {
         let server_config = Self::configure_server()?;
         let endpoint = Endpoint::server(server_config, bind_addr)?;
-        let _discovery_daemon = {
+        let discovery_daemon = if enable_discovery {
             let config = config.lock().unwrap();
-            discovery::register_service(&config)?
+            Some(discovery::register_service(&config)?)
+        } else {
+            None
         };
 
         Ok(Self {
             endpoint,
             config,
-            _discovery_daemon: Arc::new(Mutex::new(_discovery_daemon)),
+            _discovery_daemon: Arc::new(Mutex::new(discovery_daemon)),
         })
     }
 
@@ -69,10 +87,13 @@ impl ReceiverDaemon {
                 }
 
                 Some(()) = reload_rx.recv() => {
-                    log::info!("Config update detected, reloading mDNS service...");
-                    let config = self.config.lock().unwrap().clone();
-                    if let Ok(new_daemon) = discovery::register_service(&config) {
-                        *self._discovery_daemon.lock().unwrap() = new_daemon;
+                    let mut guard = self._discovery_daemon.lock().unwrap();
+                    if guard.is_some() {
+                        log::info!("Config update detected, reloading mDNS service...");
+                        let config = self.config.lock().unwrap().clone();
+                        if let Ok(new_daemon) = discovery::register_service(&config) {
+                            *guard = Some(new_daemon);
+                        }
                     }
                 }
 
@@ -381,16 +402,18 @@ impl PendingTransfer {
 
                 staging.clone().prepare_destination(&instructions).await?;
 
-                let (total_remaining_size, total_full_size, large_file_states) = instructions
-                    .iter()
-                    .fold((0, 0, Vec::new()), |(remaining, full, mut states), ins| {
-                        states.push(&ins.state);
-                        (
-                            remaining + ins.remaining_bytes,
-                            full + ins.metadata.size,
-                            states,
-                        )
-                    });
+                let (total_remaining_size, total_full_size, large_file_states) =
+                    instructions.iter().fold(
+                        (0, 0, HashMap::new()),
+                        |(remaining, full, mut states), ins| {
+                            states.insert(ins.metadata.file_id, &ins.state);
+                            (
+                                remaining + ins.remaining_bytes,
+                                full + ins.metadata.size,
+                                states,
+                            )
+                        },
+                    );
 
                 if !Self::is_space_available(total_remaining_size, target_dir).await {
                     let _ = staging.cleanup();
@@ -482,6 +505,10 @@ impl Receiver {
                     reader.read_exact(&mut path_buf).await?;
                     let relative_path = String::from_utf8(path_buf)?;
 
+                    if !is_safe_relative_path(Path::new(&relative_path)) {
+                        anyhow::bail!("Invalid path")
+                    }
+
                     let modified = reader.read_u64().await?;
 
                     let data_len = reader.read_u64().await? as usize;
@@ -567,10 +594,24 @@ impl Receiver {
         let chunk_count: usize = rmp_serde::from_slice(&buf)?;
         log::info!("Receiver: expects to receive {} chunks", chunk_count);
 
+        let mut first_error: Option<anyhow::Error> = None;
+
         for _ in 0..chunk_count {
-            let mut chunk_stream = self.connection.accept_uni().await?;
+            let mut chunk_stream = match self.connection.accept_uni().await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    first_error = Some(e.into());
+                    break;
+                }
+            };
             let sessions_clone = self.sessions.clone();
-            let permit = semaphore.clone().acquire_owned().await?;
+            let permit = match semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    first_error = Some(e.into());
+                    break;
+                }
+            };
             let cancel_clone = cancel_token.clone();
 
             join_set.spawn(async move {
@@ -601,8 +642,6 @@ impl Receiver {
                 anyhow::Ok(())
             });
         }
-
-        let mut first_error: Option<anyhow::Error> = None;
 
         // Handle Network errors
         while let Some(res) = join_set.join_next().await {
