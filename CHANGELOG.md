@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1](https://github.com/kofta999/tensou/compare/tensou-v0.2.0...tensou-v0.2.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **core/net:** include chunk stream acceptance into first_error to cleanly exit on error ([9a56971](https://github.com/kofta999/tensou/commit/9a5697186b0700582b4ba0eaad20f9381297a56f))
+* **core/net:** validate relative paths for small files ([d6bda9e](https://github.com/kofta999/tensou/commit/d6bda9eb9f2b89702137e1b9bde720b27e98e99c))
+* **core:** add size and modified to state file to improve file checks ([fb35854](https://github.com/kofta999/tensou/commit/fb358549d9e6bfbc41aa38932a50ab3e186fa9fa))
+* **core:** add stream_small_files to reconnect loop and improve small file error handling ([08c1828](https://github.com/kofta999/tensou/commit/08c18288dcad2b391539817f7a2baf66b979e65c))
+* **core:** convert large_files_state into a hashmap to prevent racing issues from id gen ([ece54e9](https://github.com/kofta999/tensou/commit/ece54e983ec4a682117754f32f36a41e0dab91dd))
+* **core:** improve connection error detection ([f801797](https://github.com/kofta999/tensou/commit/f8017978d870160334d02f87700a6c95422b53ff))
+* multiple perf and correctness fixes; CI benching ([88f2cdd](https://github.com/kofta999/tensou/commit/88f2cdd28b182b873edb56a758610466bdeb5953))
+
 ## [0.2.0](https://github.com/kofta999/tensou/compare/tensou-v0.1.0...tensou-v0.2.0) (2026-08-05)
 
 
