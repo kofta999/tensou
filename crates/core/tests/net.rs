@@ -682,7 +682,10 @@ async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()
     // Simulate a leftover partial transfer of an old 10MB file (0xAA)
     let staging_dir = dest_dir.path().join(".tensou");
     std::fs::create_dir_all(&staging_dir)?;
-    std::fs::write(staging_dir.join("payload.bin.part"), vec![0xAAu8; 10 * 1024 * 1024])?;
+    std::fs::write(
+        staging_dir.join("payload.bin.part"),
+        vec![0xAAu8; 10 * 1024 * 1024],
+    )?;
     std::fs::write(staging_dir.join("payload.bin.state"), [0b0000_0001u8])?;
 
     // Now send a completely different 10MB payload.bin (0xBB)
@@ -712,10 +715,194 @@ async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let dest_path = dest_dir.path().join("payload.bin");
-    assert!(dest_path.exists(), "payload.bin should exist at destination");
+    assert!(
+        dest_path.exists(),
+        "payload.bin should exist at destination"
+    );
     assert!(
         file_diff::diff(source_path.to_str().unwrap(), dest_path.to_str().unwrap()),
         "Received payload.bin must match new source (0xBB), not stale .part bytes (0xAA)"
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_immediate_sync_completion_no_deadlock() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+
+    let small_path = source_dir.path().join("small.txt");
+    let large_path = source_dir.path().join("large.bin");
+    std::fs::write(&small_path, b"already synced small")?;
+    std::fs::write(&large_path, vec![0x55u8; 6 * 1024 * 1024])?;
+
+    for (src, name) in [(&small_path, "small.txt"), (&large_path, "large.bin")] {
+        let dst = dest_dir.path().join(name);
+        std::fs::copy(src, &dst)?;
+        let mtime = std::fs::metadata(src)?.modified()?;
+        std::fs::File::open(&dst)?.set_modified(mtime)?;
+    }
+
+    let config = Arc::new(Mutex::new(Config {
+        target_dir: dest_dir.path().to_path_buf(),
+        transfer_mode: tensou_core::protocol::TransferMode::Sync,
+        ..Default::default()
+    }));
+
+    let (addr, server_handle) =
+        spawn_daemon(config, Arc::new(AutoAccept), Arc::new(TestObserver)).await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(&[small_path.clone(), large_path.clone()]),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false))),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Immediate Sync completion deadlocked (>5s)"))??;
+
+    assert!(file_diff::diff(
+        large_path.to_str().unwrap(),
+        dest_dir.path().join("large.bin").to_str().unwrap()
+    ));
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Result<()> {
+    use tensou_core::protocol::TransferError;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let source_path = source_dir.path().join("abort.bin");
+    std::fs::write(&source_path, vec![0x77u8; 24 * 1024 * 1024])?;
+
+    struct FailureCaptureObserver {
+        tx: tokio::sync::mpsc::UnboundedSender<TransferError>,
+    }
+    impl TransferObserver for FailureCaptureObserver {
+        fn on_transfer_failed(&self, _id: Uuid, error: &TransferError) {
+            let _ = self.tx.send(error.clone());
+        }
+    }
+
+    let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(FailureCaptureObserver { tx: fail_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(&[source_path]),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    // Simulate a sudden network/process abort by dropping the client task mid-transfer
+    let send_handle = tokio::spawn(async move {
+        let _ = client
+            .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    send_handle.abort();
+
+    let err = tokio::time::timeout(Duration::from_secs(15), fail_rx.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("Receiver did not report failure within 15s"))?
+        .ok_or_else(|| anyhow::anyhow!("Failure channel closed"))?;
+
+    assert_eq!(
+        err,
+        TransferError::ConnectionLoss,
+        "Aborted connection should be classified as ConnectionLoss, got: {:?}",
+        err
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let source_path = source_dir.path().join("pause_resume.bin");
+    let mut buf = vec![0u8; 24 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut buf);
+    std::fs::write(&source_path, &buf)?;
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(TestObserver),
+    )
+    .await;
+
+    let transfer_id = Uuid::new_v4();
+
+    // Perform 5 rapid pause cycles, then let the 6th resume finish
+    for cycle in 0..6 {
+        let cancel = CancellationToken::new();
+        let is_paused = Arc::new(AtomicBool::new(false));
+        let mut client = Sender::connect(
+            addr,
+            SendType::Files(std::slice::from_ref(&source_path)),
+            make_sender_info(),
+            cancel.clone(),
+            transfer_id,
+        )
+        .await?
+        .unwrap();
+
+        if cycle < 5 {
+            let cancel_c = cancel.clone();
+            let paused_c = is_paused.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                paused_c.store(true, std::sync::atomic::Ordering::Relaxed);
+                cancel_c.cancel();
+            });
+            let _ = client
+                .process_chunks(Arc::new(TestObserver {}), is_paused)
+                .await;
+        } else {
+            client
+                .process_chunks(Arc::new(TestObserver {}), is_paused)
+                .await?;
+        }
+    }
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let dest_path = dest_dir.path().join("pause_resume.bin");
+    assert!(dest_path.exists(), "Final file should exist after resume");
+    assert!(
+        file_diff::diff(source_path.to_str().unwrap(), dest_path.to_str().unwrap()),
+        "File must be byte-perfect after rapid pause/resume cycles"
     );
 
     server_handle.abort();
