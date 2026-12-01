@@ -70,9 +70,7 @@ impl TransferObserver for SignalObserver {
 }
 
 async fn wait_for_receiver(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<
-        Result<(), tensou_core::protocol::TransferError>,
-    >,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Result<(), tensou_core::protocol::TransferError>>,
 ) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
