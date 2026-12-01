@@ -9,6 +9,7 @@ use crate::{
         self, ChunkHeader, TransferConsentHandler, TransferError, TransferMode, TransferObserver,
         TransferPayload, TransferRequest,
     },
+    util::is_safe_relative_path,
 };
 use mdns_sd::ServiceDaemon;
 use quinn::{Endpoint, ServerConfig, TransportConfig};
@@ -483,6 +484,10 @@ impl Receiver {
                     let mut path_buf = vec![0u8; path_len];
                     reader.read_exact(&mut path_buf).await?;
                     let relative_path = String::from_utf8(path_buf)?;
+
+                    if !is_safe_relative_path(Path::new(&relative_path)) {
+                        anyhow::bail!("Invalid path")
+                    }
 
                     let modified = reader.read_u64().await?;
 
