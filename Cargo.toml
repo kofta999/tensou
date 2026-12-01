@@ -1,9 +1,5 @@
 [workspace]
-members = [
-    "crates/core",
-    "crates/cli",
-    "crates/gui"
-]
+members = ["crates/core", "crates/cli", "crates/gui"]
 
 [workspace.package]
 edition = "2024"
@@ -53,11 +49,11 @@ build = "build.rs"
 winresource = "0.1.19"
 
 [profile.release]
-opt-level = "z"      # Optimize for size
-lto = true          # Enable Link-Time Optimization (LTO)
-codegen-units = 1   # Limit to 1 codegen unit to enable full LTO optimizations
+opt-level = 3
+lto = true        # Enable Link-Time Optimization (LTO)
+codegen-units = 1 # Limit to 1 codegen unit to enable full LTO optimizations
 # panic = "abort"     # Remove unwinding information (reduces binary size)
-strip = true        # Automatically strip debug symbols from binary
+strip = true # Automatically strip debug symbols from binary
 
 [package.metadata.packager]
 product-name = "Tensou"
