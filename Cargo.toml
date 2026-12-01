@@ -6,7 +6,6 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
 edition = "2024"
 authors = ["kofta999"]
 description = "A fast and secure file transfer tool."
@@ -33,8 +32,8 @@ tensou-gui = { path = "crates/gui" }
 
 [dependencies]
 tensou-core = { workspace = true }
-tensou-cli = { workspace = true }
-tensou-gui = { workspace = true }
+tensou-cli = { workspace = true, default-features = false }
+tensou-gui = { workspace = true, optional = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 rustls = { workspace = true }
@@ -73,6 +72,6 @@ binaries-dir = "target/release"
 formats = ["appimage"]
 icons = ["assets/icon.png"]
 
-[[package.metadata.packager.binaries]]
-main = true
-path = "tensou"
+[features]
+default = ["gui"]
+gui = ["dep:tensou-gui", "tensou-cli/gui"]

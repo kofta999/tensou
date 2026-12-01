@@ -60,7 +60,12 @@ pub async fn run() -> anyhow::Result<()> {
             });
             recieve::run(port, output, transfer_mode).await
         }
-        None => tensou_gui::run(),
+        None => {
+            #[cfg(feature = "gui")]
+            { tensou_gui::run() }
+            #[cfg(not(feature = "gui"))]
+            { anyhow::bail!("GUI not available in this build; use `tensou --help`") }
+        }
     }
 }
 
