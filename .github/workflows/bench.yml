@@ -42,7 +42,9 @@ jobs:
 
       - name: Run Benchmarks (master)
         if: github.ref == 'refs/heads/master'
-        run: cargo bench -p tensou-core -- --save-baseline base
+        run: |
+          cargo bench -p tensou-core --bench manifest -- --save-baseline base
+          cargo bench -p tensou-core --bench transfer -- --save-baseline base
 
       - name: Save Benchmark Baseline
         if: github.ref == 'refs/heads/master'
@@ -53,7 +55,9 @@ jobs:
 
       - name: Run Benchmarks (PR)
         if: github.event_name == 'pull_request'
-        run: cargo bench -p tensou-core
+        run: |
+          cargo bench -p tensou-core --bench manifest
+          cargo bench -p tensou-core --bench transfer
 
       - name: Compare Against Baseline
         if: github.event_name == 'pull_request'
