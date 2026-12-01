@@ -670,3 +670,54 @@ async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()>
     Ok(())
 }
 
+/// Regression test (P0): Stale `.part`/`.state` files from an earlier transfer of a different
+/// file with the same name must not silently corrupt a new transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+
+    // Simulate a leftover partial transfer of an old 10MB file (0xAA)
+    let staging_dir = dest_dir.path().join(".tensou");
+    std::fs::create_dir_all(&staging_dir)?;
+    std::fs::write(staging_dir.join("payload.bin.part"), vec![0xAAu8; 10 * 1024 * 1024])?;
+    std::fs::write(staging_dir.join("payload.bin.state"), [0b0000_0001u8])?;
+
+    // Now send a completely different 10MB payload.bin (0xBB)
+    let source_path = source_dir.path().join("payload.bin");
+    std::fs::write(&source_path, vec![0xBBu8; 10 * 1024 * 1024])?;
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), false),
+        Arc::new(AutoAccept),
+        Arc::new(TestObserver),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_path)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let dest_path = dest_dir.path().join("payload.bin");
+    assert!(dest_path.exists(), "payload.bin should exist at destination");
+    assert!(
+        file_diff::diff(source_path.to_str().unwrap(), dest_path.to_str().unwrap()),
+        "Received payload.bin must match new source (0xBB), not stale .part bytes (0xAA)"
+    );
+
+    server_handle.abort();
+    Ok(())
+}

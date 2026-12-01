@@ -1,4 +1,5 @@
 use crate::{
+    STATE_HEADER_LEN,
     disk::TransferStaging,
     protocol::{
         ChunkHeader, ChunkPacket, ChunkPacketReceiver, ChunkPacketSender, JobInstruction, Metadata,
@@ -113,12 +114,21 @@ impl ReceiveSessionInner {
         if self.metadata.size <= self.metadata.chunk_size {
             return Ok(());
         }
-        let raw_slice = self.state.lock().unwrap().0.as_raw_slice().to_vec();
-        tokio::fs::write(
-            &self.staging.state_path(&self.metadata.relative_path),
-            &raw_slice,
-        )
-        .await?;
+        let buf = {
+            let state = self.state.lock().unwrap();
+            let raw = state.0.as_raw_slice();
+            let mut buf = Vec::with_capacity(STATE_HEADER_LEN + raw.len());
+            buf.extend_from_slice(&self.metadata.size.to_le_bytes());
+            buf.extend_from_slice(&self.metadata.modified.to_le_bytes());
+            buf.extend_from_slice(raw);
+            buf
+        };
+
+        let state_path = self.staging.state_path(&self.metadata.relative_path);
+        let tmp_path = state_path.with_added_extension("tmp");
+
+        tokio::fs::write(&tmp_path, &buf).await?;
+        tokio::fs::rename(&tmp_path, &state_path).await?;
         Ok(())
     }
 
@@ -141,16 +151,17 @@ impl ReceiveSessionInner {
                     self.staging
                         .create_file_staging_dir(&self.metadata.relative_path)?;
                 }
+                let is_resumed = self.is_resumed.load(Ordering::Relaxed);
 
                 let f = tokio::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
-                    .truncate(false)
+                    .truncate(!is_resumed)
                     .open(write_path)
                     .await?;
 
-                if !self.is_resumed.load(Ordering::Relaxed) {
+                if !is_resumed {
                     if !is_small {
                         f.set_len(self.metadata.size).await?;
                     }

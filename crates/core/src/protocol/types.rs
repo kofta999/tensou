@@ -1,4 +1,4 @@
-use crate::FileId;
+use crate::{FileId, STATE_HEADER_LEN};
 use async_trait::async_trait;
 use bitvec::{bitvec, order::Lsb0, vec::BitVec};
 use serde::{Deserialize, Serialize};
@@ -147,18 +147,30 @@ impl JobInstruction {
     ) -> anyhow::Result<()> {
         // Partial Transfer -> State file exists
         if state_file_path.exists() {
-            let state_bytes = fs::read(state_file_path)?;
-            let mut bitvec: BitVec<u8, Lsb0> = BitVec::from_vec(state_bytes);
-            let expected_len = self.state.0.len();
-            if bitvec.len() < expected_len {
-                bitvec.resize(expected_len, false);
-            } else {
-                bitvec.truncate(expected_len);
+            let bytes = fs::read(state_file_path)?;
+            if bytes.len() >= STATE_HEADER_LEN {
+                let saved_size = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                let saved_modified =
+                    u64::from_le_bytes(bytes[8..STATE_HEADER_LEN].try_into().unwrap());
+
+                if saved_size == self.metadata.size && saved_modified == self.metadata.modified {
+                    let mut bitvec: BitVec<u8, Lsb0> =
+                        BitVec::from_vec(bytes[STATE_HEADER_LEN..].to_vec());
+                    let expected_len = self.state.0.len();
+                    if bitvec.len() < expected_len {
+                        bitvec.resize(expected_len, false);
+                    } else {
+                        bitvec.truncate(expected_len);
+                    }
+
+                    self.is_resumed = true;
+                    self.state = State(bitvec);
+                    self.remaining_bytes = self.get_remaining_size();
+                    return Ok(());
+                }
             }
 
-            self.is_resumed = true;
-            self.state = State(bitvec);
-            self.remaining_bytes = self.get_remaining_size();
+            let _ = fs::remove_file(state_file_path);
         // File Already Transferred -> Assume state file is all 1s (only when overwrite is false)
         } else if !overwrite
             && let Ok(metadata) = fs::metadata(final_file_path)
