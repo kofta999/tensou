@@ -77,7 +77,8 @@ mod tests {
 
     #[test]
     fn connection_error_detects_read_errors() {
-        let err: anyhow::Error = quinn::ReadError::ConnectionLost(quinn::ConnectionError::Reset).into();
+        let err: anyhow::Error =
+            quinn::ReadError::ConnectionLost(quinn::ConnectionError::Reset).into();
         assert!(is_connection_error(&err));
 
         let err: anyhow::Error = quinn::ReadExactError::ReadError(
@@ -86,9 +87,9 @@ mod tests {
         .into();
         assert!(is_connection_error(&err));
 
-        let err: anyhow::Error = quinn::ReadToEndError::Read(
-            quinn::ReadError::ConnectionLost(quinn::ConnectionError::Reset),
-        )
+        let err: anyhow::Error = quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(
+            quinn::ConnectionError::Reset,
+        ))
         .into();
         assert!(is_connection_error(&err));
 

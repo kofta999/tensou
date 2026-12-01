@@ -62,9 +62,13 @@ pub async fn run() -> anyhow::Result<()> {
         }
         None => {
             #[cfg(feature = "gui")]
-            { tensou_gui::run() }
+            {
+                tensou_gui::run()
+            }
             #[cfg(not(feature = "gui"))]
-            { anyhow::bail!("GUI not available in this build; use `tensou --help`") }
+            {
+                anyhow::bail!("GUI not available in this build; use `tensou --help`")
+            }
         }
     }
 }

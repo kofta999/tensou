@@ -186,7 +186,11 @@ fn benchmark_transfer(c: &mut Criterion) {
     let mut group = c.benchmark_group("transfer");
     group.sample_size(10);
     group.warm_up_time(std::time::Duration::from_secs(1));
-    group.measurement_time(std::time::Duration::from_secs(if use_full { 60 } else { 10 }));
+    group.measurement_time(std::time::Duration::from_secs(if use_full {
+        60
+    } else {
+        10
+    }));
 
     for fixture in fixtures {
         let source_dir = make_tempdir(bench_dir.as_ref());
