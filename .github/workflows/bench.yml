@@ -1,0 +1,66 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Core Benchmarks
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore Benchmark Baseline
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/criterion
+          key: criterion-baseline-${{ runner.os }}-${{ github.base_ref }}-${{ github.sha }}
+          restore-keys: |
+            criterion-baseline-${{ runner.os }}-${{ github.base_ref }}-
+            criterion-baseline-${{ runner.os }}-
+
+      - name: Run Benchmarks (master)
+        if: github.ref == 'refs/heads/master'
+        run: cargo bench -p tensou-core -- --save-baseline base
+
+      - name: Save Benchmark Baseline
+        if: github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v4
+        with:
+          path: target/criterion
+          key: criterion-baseline-${{ runner.os }}-master-${{ github.sha }}
+
+      - name: Run Benchmarks (PR)
+        if: github.event_name == 'pull_request'
+        run: cargo bench -p tensou-core
+
+      - name: Compare Against Baseline
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/bench_compare.py --output bench_report.md
+
+      - name: Comment PR with Benchmark Results
+        if: github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          path: bench_report.md

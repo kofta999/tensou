@@ -41,21 +41,22 @@ const FIXTURES: &[Fixture] = &[
         files_per_level: 100,
     },
     Fixture {
-        nesting_level: 100,
+        nesting_level: 50,
         name: "Deep_Structure",
-        files_per_level: 100,
+        files_per_level: 50,
     },
     Fixture {
         nesting_level: 10,
         name: "Realistic_Large_Tree",
-        files_per_level: 100_000,
+        files_per_level: 1_000,
     },
 ];
 
 fn benchmark_manifest(c: &mut Criterion) {
     let mut group = c.benchmark_group("manifest");
     group.sample_size(10);
-    group.measurement_time(std::time::Duration::from_secs(30));
+    group.warm_up_time(std::time::Duration::from_secs(1));
+    group.measurement_time(std::time::Duration::from_secs(5));
 
     for fixture in FIXTURES {
         let tempdir = fixture.create_dir();
