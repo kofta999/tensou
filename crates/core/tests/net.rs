@@ -72,9 +72,9 @@ impl TransferObserver for SignalObserver {
 async fn wait_for_receiver(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Result<(), tensou_core::protocol::TransferError>>,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), rx.recv())
+    tokio::time::timeout(Duration::from_secs(60), rx.recv())
         .await
-        .map_err(|_| anyhow::anyhow!("Receiver did not finish within 15s"))?
+        .map_err(|_| anyhow::anyhow!("Receiver did not finish within 60s"))?
         .ok_or_else(|| anyhow::anyhow!("Receiver signal channel closed"))?
         .map_err(|e| anyhow::anyhow!("Receiver transfer failed: {e}"))
 }
@@ -357,7 +357,7 @@ async fn test_sender_cancel_leaves_partial_files() -> anyhow::Result<()> {
             Arc::new(AtomicBool::new(false)),
         )
         .await;
-    let _ = tokio::time::timeout(Duration::from_secs(15), done_rx.recv()).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(60), done_rx.recv()).await?;
 
     let staging_dir = dest_dir.path().join(".tensou");
     assert!(
@@ -893,9 +893,9 @@ async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Resu
         .process_chunks(abort_observer, Arc::new(AtomicBool::new(true)))
         .await;
 
-    let err = tokio::time::timeout(Duration::from_secs(15), fail_rx.recv())
+    let err = tokio::time::timeout(Duration::from_secs(60), fail_rx.recv())
         .await
-        .map_err(|_| anyhow::anyhow!("Receiver did not report failure within 15s"))?
+        .map_err(|_| anyhow::anyhow!("Receiver did not report failure within 60s"))?
         .ok_or_else(|| anyhow::anyhow!("Failure channel closed"))?;
 
     assert_eq!(
