@@ -419,15 +419,17 @@ impl Sender {
         while let Some(res) = rx.recv().await {
             let task = res?;
             let perf_start = perf.as_ref().map(|_| std::time::Instant::now());
-            sender
-                .write_u64(task.metadata.relative_path.len() as u64)
-                .await?;
-            sender
-                .write_all(task.metadata.relative_path.as_bytes())
-                .await?;
-            sender.write_u64(task.metadata.modified).await?;
-            sender.write_u64(task.metadata.size).await?;
-            sender.write_all(&task.data).await?;
+            let path_bytes = task.metadata.relative_path.as_bytes();
+            let total_size = std::mem::size_of::<u64>() * 3 + path_bytes.len() + task.data.len();
+
+            let mut buf = Vec::<u8>::with_capacity(total_size);
+            buf.extend_from_slice(&(task.metadata.relative_path.len() as u64).to_be_bytes());
+            buf.extend_from_slice(&path_bytes);
+            buf.extend_from_slice(&task.metadata.modified.to_be_bytes());
+            buf.extend_from_slice(&task.metadata.size.to_be_bytes());
+            buf.extend_from_slice(&task.data);
+
+            sender.write_all(&buf).await?;
 
             observer.on_chunk_transferred(transfer_id, task.metadata.size);
             if let (Some(stage), Some(start)) = (&perf, perf_start) {
