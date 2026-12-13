@@ -1097,3 +1097,202 @@ fn walkdir_count(dir: &std::path::Path) -> usize {
     }
     n
 }
+
+// ==== E2: GUI-mimicking observer (suspect: per-file on_chunk_transferred flood) ====
+
+enum GuiLikeEvent {
+    ChunkTransferred { transfer_id: String, bytes: u64 },
+}
+
+/// Mirrors `crates/gui/src/state.rs` GuiObserver::on_chunk_transferred:
+/// allocates a String and sends on an unbounded channel, per file.
+struct GuiLikeObserver {
+    tx: tokio::sync::mpsc::UnboundedSender<GuiLikeEvent>,
+    sent: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TransferObserver for GuiLikeObserver {
+    fn on_chunk_transferred(&self, transfer_id: Uuid, bytes: u64) {
+        self.sent
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.tx.send(GuiLikeEvent::ChunkTransferred {
+            transfer_id: transfer_id.to_string(),
+            bytes,
+        });
+    }
+}
+
+/// Mirrors the consumer in `crates/gui/src/background.rs::spawn_transfers`:
+/// one event at a time via select!, locks both transfer vecs per event,
+/// finds the transfer, accumulates bytes, flushes on a 33ms tick when dirty.
+/// (No Slint rendering — that part is already throttled to ~30fps there.)
+fn spawn_gui_like_consumer(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<GuiLikeEvent>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let processed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let flushes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let processed_c = processed.clone();
+    let flushes_c = flushes.clone();
+    let handle = tokio::spawn(async move {
+        let transfers: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let completed: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut active_dirty = false;
+        let mut completed_dirty = false;
+        loop {
+            tokio::select! {
+                maybe_event = rx.recv() => {
+                    let Some(event) = maybe_event else { break };
+                    // Lock both vecs per event, like background.rs:107-108
+                    let mut active = transfers.lock().unwrap();
+                    let _completed = completed.lock().unwrap();
+                    match event {
+                        GuiLikeEvent::ChunkTransferred { transfer_id, bytes } => {
+                            if let Some(t) = active.iter_mut().find(|x| x.0 == transfer_id) {
+                                t.1 += bytes;
+                            } else {
+                                active.push((transfer_id, bytes));
+                            }
+                        }
+                    }
+                    drop(active);
+                    drop(_completed);
+                    processed_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    active_dirty = true;
+                    completed_dirty = true;
+                }
+                _ = interval.tick() => {
+                    if active_dirty || completed_dirty {
+                        flushes_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        active_dirty = false;
+                        completed_dirty = false;
+                    }
+                }
+            }
+        }
+    });
+    (handle, processed, flushes)
+}
+
+fn create_tiny_fixture(
+    base: &std::path::Path,
+    num_files: usize,
+    file_size: usize,
+    many_dirs: bool,
+) -> anyhow::Result<std::path::PathBuf> {
+    let source_folder = base.join("fixture");
+    std::fs::create_dir(&source_folder)?;
+    let content = vec![0xEEu8; file_size];
+    for i in 0..num_files {
+        let path = if many_dirs {
+            let sub = source_folder.join(format!("sub_{:03}", i % 200));
+            std::fs::create_dir_all(&sub)?;
+            sub.join(format!("file_{i}.bin"))
+        } else {
+            source_folder.join(format!("file_{i}.bin"))
+        };
+        std::fs::write(&path, &content)?;
+    }
+    Ok(source_folder)
+}
+
+/// E2 A/B: same fixture/transfer as `perf_small_files`, but both sides use the
+/// GUI-mimicking observer + event consumer. Compare wall + stage times vs the
+/// no-op-observer `perf_small_files` run to convict or exonerate the observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let num_files: usize = std::env::var("TENSOU_PERF_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    let file_size: usize = std::env::var("TENSOU_PERF_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    let many_dirs = std::env::var("TENSOU_PERF_LAYOUT").is_ok_and(|v| v == "many-dirs");
+    let src_base = std::env::var("TENSOU_PERF_SRC").ok().map(std::path::PathBuf::from);
+    let dest_base = std::env::var("TENSOU_PERF_DEST").ok().map(std::path::PathBuf::from);
+    let source_dir = match &src_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+    let dest_dir = match &dest_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+    let source_folder = create_tiny_fixture(source_dir.path(), num_files, file_size, many_dirs)?;
+
+    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<GuiLikeEvent>();
+    let (consumer_handle, processed, flushes) = spawn_gui_like_consumer(rx);
+    let receiver_observer: Arc<dyn TransferObserver> = Arc::new(GuiLikeObserver {
+        tx: tx.clone(),
+        sent: sent.clone(),
+    });
+    let sender_observer: Arc<dyn TransferObserver> = Arc::new(GuiLikeObserver {
+        tx,
+        sent: sent.clone(),
+    });
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        receiver_observer,
+    )
+    .await;
+
+    let start = std::time::Instant::now();
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_folder)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    client
+        .process_chunks(sender_observer, Arc::new(AtomicBool::new(false)))
+        .await?;
+    let elapsed = start.elapsed();
+
+    // How far behind is the GUI-like consumer when the transfer ends?
+    let sent_at_end = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let processed_at_end = processed.load(std::sync::atomic::Ordering::Relaxed);
+    let drain_start = std::time::Instant::now();
+    while processed.load(std::sync::atomic::Ordering::Relaxed) < sent_at_end
+        && drain_start.elapsed() < Duration::from_secs(10)
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let drained = processed.load(std::sync::atomic::Ordering::Relaxed) >= sent_at_end;
+
+    let received = dest_dir.path().join("fixture");
+    assert_eq!(walkdir_count(&received), num_files, "received count mismatch");
+
+    eprintln!(
+        "=== PERF-GUI files={} size={}B layout={} elapsed={:.3?} ({:.0} files/s) observer: sent={} processed_at_end={} backlog_at_end={} drained={} catchup={:.1?} flushes={} ===",
+        num_files,
+        file_size,
+        if many_dirs { "many-dirs" } else { "one-dir" },
+        elapsed,
+        num_files as f64 / elapsed.as_secs_f64(),
+        sent_at_end,
+        processed_at_end,
+        sent_at_end - processed_at_end,
+        drained,
+        drain_start.elapsed(),
+        flushes.load(std::sync::atomic::Ordering::Relaxed),
+    );
+
+    server_handle.abort();
+    consumer_handle.abort();
+    Ok(())
+}
