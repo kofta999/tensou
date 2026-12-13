@@ -246,9 +246,30 @@ impl Sender {
             let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<SmallFileSendTask>>(
                 crate::SMALL_FILES_CHANNEL_CAPACITY,
             );
-            crate::disk::spawn_parallel_small_file_readers(targets, self.cancel_token.clone(), tx);
+            let perf_read = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
+            let perf_write = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
+            crate::disk::spawn_parallel_small_file_readers(
+                targets,
+                self.cancel_token.clone(),
+                tx,
+                perf_read.clone(),
+            );
 
-            Self::write_small_files_to_stream(&mut sender, rx, observer, self.transfer_id).await?;
+            Self::write_small_files_to_stream(
+                &mut sender,
+                rx,
+                observer,
+                self.transfer_id,
+                perf_write.clone(),
+            )
+            .await?;
+
+            if let Some(stage) = &perf_read {
+                stage.report("sender small-file read (fs::read, cumulative over threads)");
+            }
+            if let Some(stage) = &perf_write {
+                stage.report("sender small-file write (QUIC writes + observer)");
+            }
         }
 
         Ok(())
@@ -393,9 +414,11 @@ impl Sender {
         mut rx: tokio::sync::mpsc::Receiver<anyhow::Result<SmallFileSendTask>>,
         observer: &Arc<dyn TransferObserver>,
         transfer_id: Uuid,
+        perf: Option<Arc<crate::PerfStage>>,
     ) -> anyhow::Result<()> {
         while let Some(res) = rx.recv().await {
             let task = res?;
+            let perf_start = perf.as_ref().map(|_| std::time::Instant::now());
             sender
                 .write_u64(task.metadata.relative_path.len() as u64)
                 .await?;
@@ -407,6 +430,9 @@ impl Sender {
             sender.write_all(&task.data).await?;
 
             observer.on_chunk_transferred(transfer_id, task.metadata.size);
+            if let (Some(stage), Some(start)) = (&perf, perf_start) {
+                stage.add(start);
+            }
         }
         sender.finish()?;
         Ok(())

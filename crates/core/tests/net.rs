@@ -980,3 +980,120 @@ async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
     server_handle.abort();
     Ok(())
 }
+
+/// Perf fixture for the small-file pipeline (Step 0 of the small-file fixes).
+///
+/// Env knobs:
+/// - `TENSOU_PERF_SRC`: base dir for the source fixture (default: system temp)
+/// - `TENSOU_PERF_DEST`: base dir for the destination (default: system temp)
+/// - `TENSOU_PERF_FILES`: file count (default: 5000)
+/// - `TENSOU_PERF_SIZE`: bytes per file (default: 128, mimics League's tiny cache files)
+/// - `TENSOU_PERF_LAYOUT`: `one-dir` (default) or `many-dirs`
+/// - `TENSOU_PERF=1`: enables per-stage timing reports from tensou-core
+///
+/// Run with: `cargo test -p tensou-core --test net perf_small_files -- --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perf_small_files() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let num_files: usize = std::env::var("TENSOU_PERF_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    let file_size: usize = std::env::var("TENSOU_PERF_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    let many_dirs = std::env::var("TENSOU_PERF_LAYOUT").is_ok_and(|v| v == "many-dirs");
+
+    let src_base = std::env::var("TENSOU_PERF_SRC").ok().map(std::path::PathBuf::from);
+    let dest_base = std::env::var("TENSOU_PERF_DEST").ok().map(std::path::PathBuf::from);
+    let source_dir = match &src_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+    let dest_dir = match &dest_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+
+    let source_folder = source_dir.path().join("fixture");
+    std::fs::create_dir(&source_folder)?;
+    let content = vec![0xEEu8; file_size];
+    for i in 0..num_files {
+        let path = if many_dirs {
+            let sub = source_folder.join(format!("sub_{:03}", i % 200));
+            std::fs::create_dir_all(&sub)?;
+            sub.join(format!("file_{i}.bin"))
+        } else {
+            source_folder.join(format!("file_{i}.bin"))
+        };
+        std::fs::write(&path, &content)?;
+    }
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(TestObserver),
+    )
+    .await;
+
+    let start = std::time::Instant::now();
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_folder)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    let elapsed = start.elapsed();
+
+    let received = dest_dir.path().join("fixture");
+    let count = walkdir_count(&received);
+    assert_eq!(count, num_files, "received file count mismatch");
+
+    let total_bytes = num_files * file_size;
+    eprintln!(
+        "=== PERF files={} size={}B layout={} src={} dest={} elapsed={:.3?} ({:.0} files/s, {:.2} MB/s) ===",
+        num_files,
+        file_size,
+        if many_dirs { "many-dirs" } else { "one-dir" },
+        src_base
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "temp".into()),
+        dest_base
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "temp".into()),
+        elapsed,
+        num_files as f64 / elapsed.as_secs_f64(),
+        (total_bytes as f64 / 1024.0 / 1024.0) / elapsed.as_secs_f64(),
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+fn walkdir_count(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}

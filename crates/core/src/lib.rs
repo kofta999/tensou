@@ -27,6 +27,45 @@ pub type FileId = usize;
 pub type TransferId = u32;
 pub type ChunkIndex = u64;
 
+/// Cumulative per-stage timing for small-file transfers, enabled via `TENSOU_PERF=1`.
+pub struct PerfStage {
+    pub nanos: std::sync::atomic::AtomicU64,
+    pub files: std::sync::atomic::AtomicU64,
+}
+
+impl PerfStage {
+    pub fn new() -> Self {
+        Self {
+            nanos: std::sync::atomic::AtomicU64::new(0),
+            files: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn add(&self, start: std::time::Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        self.files.fetch_add(1, Relaxed);
+    }
+
+    pub fn report(&self, label: &str) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let files = self.files.load(Relaxed);
+        let secs = self.nanos.load(Relaxed) as f64 / 1e9;
+        if files > 0 {
+            eprintln!(
+                "[perf] {label}: {files} files, cumulative {secs:.3}s ({:.0} files/s cumulative)",
+                files as f64 / secs
+            );
+        }
+    }
+}
+
+pub fn perf_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TENSOU_PERF").is_ok_and(|v| v == "1"))
+}
+
 pub mod config;
 pub mod crypto;
 pub mod discovery;

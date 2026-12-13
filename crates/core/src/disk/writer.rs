@@ -31,8 +31,10 @@ pub fn write_small_files_to_disk(
     staging: Arc<TransferStaging>,
     observer: Arc<dyn TransferObserver>,
     transfer_id: Uuid,
+    perf: Option<Arc<crate::PerfStage>>,
 ) -> anyhow::Result<()> {
     while let Ok(payload) = rx.recv() {
+        let perf_start = perf.as_ref().map(|_| std::time::Instant::now());
         let data_len = payload.data.len() as u64;
         let final_path = staging.final_path(&payload.relative_path);
         staging.create_file_destination_dir(&payload.relative_path)?;
@@ -43,6 +45,9 @@ pub fn write_small_files_to_disk(
         }
 
         observer.on_chunk_transferred(transfer_id, data_len);
+        if let (Some(stage), Some(start)) = (&perf, perf_start) {
+            stage.add(start);
+        }
     }
     Ok(())
 }

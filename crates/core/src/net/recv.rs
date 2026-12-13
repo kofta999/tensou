@@ -492,6 +492,8 @@ impl Receiver {
         file_count: u64,
         tx: std::sync::mpsc::SyncSender<SmallFilePayload>,
         cancel_token: CancellationToken,
+        perf_parse: Option<Arc<crate::PerfStage>>,
+        perf_send: Option<Arc<crate::PerfStage>>,
     ) -> anyhow::Result<()> {
         for _ in 0..file_count {
             tokio::select! {
@@ -500,6 +502,7 @@ impl Receiver {
                 }
 
                 res = async {
+                    let perf_start = perf_parse.as_ref().map(|_| std::time::Instant::now());
                     let path_len = reader.read_u64().await? as usize;
                     let mut path_buf = vec![0u8; path_len];
                     reader.read_exact(&mut path_buf).await?;
@@ -515,6 +518,10 @@ impl Receiver {
                     let mut data = vec![0u8; data_len];
                     reader.read_exact(&mut data).await?;
 
+                    if let (Some(stage), Some(start)) = (&perf_parse, perf_start) {
+                        stage.add(start);
+                    }
+                    let perf_send_start = perf_send.as_ref().map(|_| std::time::Instant::now());
                     if tx
                         .send(SmallFilePayload {
                             relative_path,
@@ -524,6 +531,9 @@ impl Receiver {
                         .is_err()
                     {
                         anyhow::bail!("Disk writer worker disconnected prematurely");
+                    }
+                    if let (Some(stage), Some(start)) = (&perf_send, perf_send_start) {
+                        stage.add(start);
                     }
 
                     anyhow::Ok(())
@@ -554,18 +564,45 @@ impl Receiver {
         let observer_clone = observer.clone();
         let transfer_id = self.transfer_id;
 
+        let perf_parse = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
+        let perf_send = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
+        let perf_disk = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
+
+        let disk_perf = perf_disk.clone();
         let disk_handle = std::thread::spawn(move || {
-            crate::disk::write_small_files_to_disk(rx, staging, observer_clone, transfer_id)
+            crate::disk::write_small_files_to_disk(
+                rx,
+                staging,
+                observer_clone,
+                transfer_id,
+                disk_perf,
+            )
         });
 
-        let net_res =
-            Self::read_small_files_from_stream(&mut reader, file_count, tx.clone(), cancel_token)
-                .await;
+        let net_res = Self::read_small_files_from_stream(
+            &mut reader,
+            file_count,
+            tx.clone(),
+            cancel_token,
+            perf_parse.clone(),
+            perf_send.clone(),
+        )
+        .await;
         drop(tx);
 
         let disk_res = disk_handle
             .join()
             .map_err(|_| anyhow::anyhow!("Disk writer thread panicked"))?;
+
+        if let Some(stage) = &perf_parse {
+            stage.report("receiver small-file parse (stream reads)");
+        }
+        if let Some(stage) = &perf_send {
+            stage.report("receiver small-file channel send (backpressure wait)");
+        }
+        if let Some(stage) = &perf_disk {
+            stage.report("receiver small-file disk write (mkdir+write+utime+observer)");
+        }
 
         net_res?;
         disk_res?;
