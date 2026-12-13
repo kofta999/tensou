@@ -23,6 +23,13 @@ pub const QUIC_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 // 5 MB (CHUNK_SIZE + extra 1 MB for headers etc)
 pub const QUIC_STREAM_RECEIVE_WINDOW: u32 = 5 * 1024 * 1024;
 
+// Tolerate receiver-side pauses (e.g. antivirus scanning bursts on Windows)
+// instead of dying on Quinn's short default idle timeout and forcing a full
+// resync. Keep-alive packets also reset the idle timer while a peer is alive
+// but momentarily not reading (disk stalls, GC, AV scans, ...).
+pub const QUIC_IDLE_TIMEOUT_SECS: u64 = 120;
+pub const QUIC_KEEP_ALIVE_INTERVAL_SECS: u64 = 10;
+
 pub type FileId = usize;
 pub type TransferId = u32;
 pub type ChunkIndex = u64;

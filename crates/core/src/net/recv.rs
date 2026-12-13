@@ -326,6 +326,12 @@ impl ReceiverDaemon {
         transport_config.max_concurrent_uni_streams(MAX_CONCURRENT_STREAMS.into());
         transport_config.stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW.into());
         transport_config.receive_window(QUIC_RECEIVE_WINDOW.into());
+        transport_config.max_idle_timeout(Some(quinn::IdleTimeout::try_from(
+            Duration::from_secs(crate::QUIC_IDLE_TIMEOUT_SECS),
+        )?));
+        transport_config.keep_alive_interval(Some(Duration::from_secs(
+            crate::QUIC_KEEP_ALIVE_INTERVAL_SECS,
+        )));
 
         let mut server_config =
             ServerConfig::with_single_cert(vec![cert_der.clone()], priv_key.into())?;
