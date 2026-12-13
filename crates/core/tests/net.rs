@@ -1006,8 +1006,12 @@ async fn perf_small_files() -> anyhow::Result<()> {
         .unwrap_or(128);
     let many_dirs = std::env::var("TENSOU_PERF_LAYOUT").is_ok_and(|v| v == "many-dirs");
 
-    let src_base = std::env::var("TENSOU_PERF_SRC").ok().map(std::path::PathBuf::from);
-    let dest_base = std::env::var("TENSOU_PERF_DEST").ok().map(std::path::PathBuf::from);
+    let src_base = std::env::var("TENSOU_PERF_SRC")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let dest_base = std::env::var("TENSOU_PERF_DEST")
+        .ok()
+        .map(std::path::PathBuf::from);
     let source_dir = match &src_base {
         Some(base) => tempfile::tempdir_in(base)?,
         None => tempdir()?,
@@ -1113,8 +1117,7 @@ struct GuiLikeObserver {
 
 impl TransferObserver for GuiLikeObserver {
     fn on_chunk_transferred(&self, transfer_id: Uuid, bytes: u64) {
-        self.sent
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.tx.send(GuiLikeEvent::ChunkTransferred {
             transfer_id: transfer_id.to_string(),
             bytes,
@@ -1217,8 +1220,12 @@ async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(128);
     let many_dirs = std::env::var("TENSOU_PERF_LAYOUT").is_ok_and(|v| v == "many-dirs");
-    let src_base = std::env::var("TENSOU_PERF_SRC").ok().map(std::path::PathBuf::from);
-    let dest_base = std::env::var("TENSOU_PERF_DEST").ok().map(std::path::PathBuf::from);
+    let src_base = std::env::var("TENSOU_PERF_SRC")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let dest_base = std::env::var("TENSOU_PERF_DEST")
+        .ok()
+        .map(std::path::PathBuf::from);
     let source_dir = match &src_base {
         Some(base) => tempfile::tempdir_in(base)?,
         None => tempdir()?,
@@ -1275,7 +1282,11 @@ async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
     let drained = processed.load(std::sync::atomic::Ordering::Relaxed) >= sent_at_end;
 
     let received = dest_dir.path().join("fixture");
-    assert_eq!(walkdir_count(&received), num_files, "received count mismatch");
+    assert_eq!(
+        walkdir_count(&received),
+        num_files,
+        "received count mismatch"
+    );
 
     eprintln!(
         "=== PERF-GUI files={} size={}B layout={} elapsed={:.3?} ({:.0} files/s) observer: sent={} processed_at_end={} backlog_at_end={} drained={} catchup={:.1?} flushes={} ===",

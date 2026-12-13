@@ -35,6 +35,7 @@ pub type TransferId = u32;
 pub type ChunkIndex = u64;
 
 /// Cumulative per-stage timing for small-file transfers, enabled via `TENSOU_PERF=1`.
+#[derive(Default)]
 pub struct PerfStage {
     pub nanos: std::sync::atomic::AtomicU64,
     pub files: std::sync::atomic::AtomicU64,

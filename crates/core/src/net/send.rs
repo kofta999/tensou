@@ -424,7 +424,7 @@ impl Sender {
 
             let mut buf = Vec::<u8>::with_capacity(total_size);
             buf.extend_from_slice(&(task.metadata.relative_path.len() as u64).to_be_bytes());
-            buf.extend_from_slice(&path_bytes);
+            buf.extend_from_slice(path_bytes);
             buf.extend_from_slice(&task.metadata.modified.to_be_bytes());
             buf.extend_from_slice(&task.metadata.size.to_be_bytes());
             buf.extend_from_slice(&task.data);
