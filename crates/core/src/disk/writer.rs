@@ -6,6 +6,8 @@ use crate::{
         State, TransferObserver,
     },
 };
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     fs,
@@ -33,16 +35,30 @@ pub fn write_small_files_to_disk(
     transfer_id: Uuid,
     perf: Option<Arc<crate::PerfStage>>,
 ) -> anyhow::Result<()> {
+    // Cache parent dirs already created by this writer: thousands of small
+    // files typically share a handful of directories, and a redundant
+    // create_dir_all per file multiplies filesystem/antivirus filter work.
+    let mut created_dirs: HashSet<std::path::PathBuf> = HashSet::new();
     while let Ok(payload) = rx.recv() {
         let perf_start = perf.as_ref().map(|_| std::time::Instant::now());
         let data_len = payload.data.len() as u64;
         let final_path = staging.final_path(&payload.relative_path);
-        staging.create_file_destination_dir(&payload.relative_path)?;
-        std::fs::write(&final_path, &payload.data)?;
-
-        if let Ok(f) = std::fs::File::open(&final_path) {
-            let _ = f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(payload.modified));
+        if let Some(parent) = final_path.parent()
+            && created_dirs.insert(parent.to_path_buf())
+        {
+            staging.create_file_destination_dir(&payload.relative_path)?;
         }
+
+        // Write and set mtime on the same open handle instead of reopening
+        // the file afterwards (halves filesystem filter/antivirus hits).
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&final_path)?;
+        file.write_all(&payload.data)?;
+        let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(payload.modified));
+        drop(file);
 
         observer.on_chunk_transferred(transfer_id, data_len);
         if let (Some(stage), Some(start)) = (&perf, perf_start) {
