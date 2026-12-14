@@ -76,7 +76,7 @@ pub fn spawn_parallel_small_file_readers(
 
     tokio::spawn(async move {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(
-            crate::SMALL_FILES_MAX_CONCURRENT_READS,
+            crate::transport().small_files_max_concurrent_reads,
         ));
         let mut join_set = tokio::task::JoinSet::new();
 

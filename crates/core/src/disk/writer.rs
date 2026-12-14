@@ -265,8 +265,9 @@ impl ReceiveSession {
         cancel_token: CancellationToken,
         staging: Arc<TransferStaging>,
     ) -> Self {
-        let (tx, rx) =
-            tokio::sync::mpsc::channel::<ChunkPacket>(crate::MAX_CONCURRENT_STREAMS.into());
+        let (tx, rx) = tokio::sync::mpsc::channel::<ChunkPacket>(
+            crate::transport().max_concurrent_streams.into(),
+        );
         let inner = Arc::new(ReceiveSessionInner {
             metadata: ins.metadata,
             state: Mutex::new(ins.state),

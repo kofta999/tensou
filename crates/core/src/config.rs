@@ -1,7 +1,86 @@
+use crate::{
+    CHUNK_SIZE, CONNECTION_CLOSED_CHECK_TIMEOUT_MS, MAX_CONCURRENT_STREAMS, MAX_REQUEST_SIZE,
+    QUIC_ESTABLISH_CONN_TIMEOUT_SECS, QUIC_IDLE_TIMEOUT_SECS, QUIC_KEEP_ALIVE_INTERVAL_SECS,
+    QUIC_RECEIVE_WINDOW, QUIC_STREAM_RECEIVE_WINDOW, REQUEST_READ_TIMEOUT_SECS, SERVER_PORT,
+    SMALL_FILE_THRESHOLD, SMALL_FILES_CHANNEL_CAPACITY, SMALL_FILES_MAX_CONCURRENT_READS,
+    SMALL_FILES_NETWORK_BUFFER_SIZE, protocol::TransferMode,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::{SERVER_PORT, protocol::TransferMode};
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct TransportConfig {
+    /// Size of each large-file chunk in bytes (default: 4 MiB).
+    /// Larger chunks reduce per-stream overhead; smaller chunks improve resume granularity.
+    pub chunk_size: usize,
+
+    /// Maximum allowed serialized handshake/manifest payload size in bytes (default: 64 MiB).
+    pub max_request_size: usize,
+
+    /// Maximum concurrent unidirectional QUIC streams per connection (default: 34:
+    /// 1 small-file stream + 1 chunk-count header + up to 32 parallel chunk streams).
+    pub max_concurrent_streams: u16,
+
+    /// Timeout in seconds for establishing the initial QUIC handshake (default: 5s).
+    pub quic_establish_conn_timeout_secs: u64,
+
+    /// Timeout in seconds for reading the sender's initial TransferRequest (default: 10s).
+    pub quic_request_read_timeout_secs: u64,
+
+    /// Connection-wide QUIC receive flow-control window in bytes (default: 32 MiB).
+    /// Shared across concurrent small-file and large-chunk streams.
+    pub quic_receive_window: u32,
+
+    /// Per-stream QUIC receive flow-control window in bytes (default: 5 MiB:
+    /// 4 MiB chunk + headroom for headers).
+    pub quic_stream_receive_window: u32,
+
+    /// Files at or below this size in bytes are batched over the small-files stream
+    /// instead of individual chunked streams (default: 64 KiB).
+    pub small_file_threshold: u64,
+
+    /// QUIC max idle timeout in seconds before dropping a stalled connection (default: 120s).
+    /// Set high enough to tolerate receiver disk/AV scanning pauses.
+    pub quic_idle_timeout_secs: u64,
+
+    /// Interval in seconds for QUIC keep-alive packets while a peer is busy (default: 10s).
+    pub quic_keep_alive_interval_secs: u64,
+
+    /// Bounded channel capacity between small-file reader/network and writer tasks (default: 64).
+    pub small_file_channel_capacity: usize,
+
+    /// `BufReader` capacity in bytes when reading the incoming small-files stream (default: 1 MiB).
+    pub small_files_network_buffer_size: usize,
+
+    /// Maximum concurrent blocking `fs::read` tasks on the sender for small files (default: 16).
+    pub small_files_max_concurrent_reads: usize,
+
+    /// Grace window in milliseconds to wait for `connection.closed()` when classifying
+    /// whether a receiver failure was caused by connection loss or an application error (default: 200ms).
+    pub connection_closed_check_timeout_ms: u64,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: CHUNK_SIZE,
+            max_request_size: MAX_REQUEST_SIZE,
+            max_concurrent_streams: MAX_CONCURRENT_STREAMS,
+            quic_establish_conn_timeout_secs: QUIC_ESTABLISH_CONN_TIMEOUT_SECS,
+            quic_request_read_timeout_secs: REQUEST_READ_TIMEOUT_SECS,
+            quic_receive_window: QUIC_RECEIVE_WINDOW,
+            quic_stream_receive_window: QUIC_STREAM_RECEIVE_WINDOW,
+            small_file_threshold: SMALL_FILE_THRESHOLD,
+            quic_idle_timeout_secs: QUIC_IDLE_TIMEOUT_SECS,
+            quic_keep_alive_interval_secs: QUIC_KEEP_ALIVE_INTERVAL_SECS,
+            small_file_channel_capacity: SMALL_FILES_CHANNEL_CAPACITY,
+            small_files_network_buffer_size: SMALL_FILES_NETWORK_BUFFER_SIZE,
+            small_files_max_concurrent_reads: SMALL_FILES_MAX_CONCURRENT_READS,
+            connection_closed_check_timeout_ms: CONNECTION_CLOSED_CHECK_TIMEOUT_MS,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -27,6 +106,9 @@ pub struct Config {
 
     /// Whether to auto-accept incoming requests without consent
     pub auto_accept: bool,
+
+    #[serde(default)]
+    pub transport_config: TransportConfig,
 }
 
 impl Default for Config {
@@ -48,6 +130,7 @@ impl Default for Config {
             transfer_mode: TransferMode::Unique,
             listen_port: SERVER_PORT,
             auto_accept: false,
+            transport_config: TransportConfig::default(),
         }
     }
 }
@@ -65,7 +148,10 @@ impl Config {
             && let Ok(content) = std::fs::read_to_string(&path)
         {
             match toml::from_str::<Config>(&content) {
-                Ok(config) => return config,
+                Ok(config) => {
+                    crate::init_transport(config.transport_config.clone());
+                    return config;
+                }
                 Err(e) => log::error!("Config parsing error: {e}"),
             }
         }
@@ -73,6 +159,7 @@ impl Config {
         // Fallback to default, write it to disk
         let default_config = Config::default();
         let _ = default_config.save();
+        crate::init_transport(default_config.transport_config.clone());
         default_config
     }
 
