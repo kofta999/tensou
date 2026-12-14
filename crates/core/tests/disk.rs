@@ -163,7 +163,7 @@ async fn test_small_files_disk_writer_direct() -> anyhow::Result<()> {
     let observer = Arc::new(TestObserver {});
     let transfer_id = Uuid::new_v4();
 
-    write_small_files_to_disk(rx, staging, observer, transfer_id, None)?;
+    write_small_files_to_disk(rx, staging, observer, transfer_id)?;
 
     let path1 = dest_dir.path().join("sub/folder/file1.txt");
     let path2 = dest_dir.path().join("file2.json");

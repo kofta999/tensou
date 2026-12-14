@@ -5603,7 +5603,6 @@ dependencies = [
  "async-trait",
  "bitvec",
  "blake3",
- "chrono",
  "criterion",
  "dirs",
  "file_diff",

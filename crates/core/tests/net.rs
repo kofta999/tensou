@@ -1307,3 +1307,253 @@ async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
     consumer_handle.abort();
     Ok(())
 }
+
+/// Overlap test (a): 2,000 small files + multi-chunk large files transferred concurrently
+/// over loopback must arrive byte-perfect with `.tensou` cleaned up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mixed_overlap_byte_perfect() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("mixed_job");
+    std::fs::create_dir_all(job_dir.join("sub"))?;
+
+    let small_count = 2_000usize;
+    let small_payload = vec![0x42u8; 4096];
+    for i in 0..small_count {
+        std::fs::write(job_dir.join(format!("sub/s_{i}.bin")), &small_payload)?;
+    }
+
+    let mut large_a = vec![0u8; 12 * 1024 * 1024];
+    let mut large_b = vec![0u8; 10 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut large_a);
+    rand::rng().fill_bytes(&mut large_b);
+    std::fs::write(job_dir.join("large_a.bin"), &large_a)?;
+    std::fs::write(job_dir.join("large_b.bin"), &large_b)?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    let recv_job = dest_dir.path().join("mixed_job");
+    assert!(!recv_job.join(".tensou").exists());
+    assert!(file_diff::diff(
+        job_dir.join("large_a.bin").to_str().unwrap(),
+        recv_job.join("large_a.bin").to_str().unwrap(),
+    ));
+    assert!(file_diff::diff(
+        job_dir.join("large_b.bin").to_str().unwrap(),
+        recv_job.join("large_b.bin").to_str().unwrap(),
+    ));
+    for i in [0, 500, 1500, small_count - 1] {
+        assert_eq!(
+            std::fs::read(recv_job.join(format!("sub/s_{i}.bin")))?,
+            small_payload
+        );
+    }
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Overlap test (b): Slow small-file disk writes on the receiver must not block
+/// large-chunk streaming — large chunks must arrive before all small files finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tensou_core::SMALL_FILE_THRESHOLD;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("slow_small_job");
+    std::fs::create_dir_all(&job_dir)?;
+
+    let small_count = 400usize;
+    let small_payload = vec![0x33u8; 4096];
+    for i in 0..small_count {
+        std::fs::write(job_dir.join(format!("s_{i}.bin")), &small_payload)?;
+    }
+
+    let mut large_buf = vec![0u8; 16 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut large_buf);
+    std::fs::write(job_dir.join("big.bin"), &large_buf)?;
+
+    struct SlowSmallObserver {
+        small_done: AtomicUsize,
+        large_before_all_small: AtomicBool,
+        small_total: usize,
+        done_tx:
+            tokio::sync::mpsc::UnboundedSender<Result<(), tensou_core::protocol::TransferError>>,
+    }
+    impl TransferObserver for SlowSmallObserver {
+        fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
+            if bytes <= SMALL_FILE_THRESHOLD {
+                std::thread::sleep(Duration::from_millis(8));
+                self.small_done.fetch_add(1, Ordering::Relaxed);
+            } else if self.small_done.load(Ordering::Relaxed) < self.small_total {
+                self.large_before_all_small.store(true, Ordering::Relaxed);
+            }
+        }
+        fn on_transfer_complete(&self, _id: Uuid) {
+            let _ = self.done_tx.send(Ok(()));
+        }
+        fn on_transfer_failed(&self, _id: Uuid, error: &tensou_core::protocol::TransferError) {
+            let _ = self.done_tx.send(Err(error.clone()));
+        }
+    }
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let observer = Arc::new(SlowSmallObserver {
+        small_done: AtomicUsize::new(0),
+        large_before_all_small: AtomicBool::new(false),
+        small_total: small_count,
+        done_tx,
+    });
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        observer.clone(),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    assert!(
+        observer.large_before_all_small.load(Ordering::Relaxed),
+        "Large chunks should arrive while small files are still writing"
+    );
+    assert!(file_diff::diff(
+        job_dir.join("big.bin").to_str().unwrap(),
+        dest_dir
+            .path()
+            .join("slow_small_job/big.bin")
+            .to_str()
+            .unwrap(),
+    ));
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Overlap test (c): Dropping the connection mid-overlap must reconnect and resume
+/// both small and large files byte-perfectly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_overlap_reconnect_mid_transfer_resumes_byte_perfect() -> anyhow::Result<()> {
+    use tensou_core::SMALL_FILE_THRESHOLD;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("reconnect_overlap");
+    std::fs::create_dir_all(&job_dir)?;
+
+    let small_count = 500usize;
+    let small_payload = vec![0x5Au8; 4096];
+    for i in 0..small_count {
+        std::fs::write(job_dir.join(format!("s_{i}.bin")), &small_payload)?;
+    }
+
+    let mut large_buf = vec![0u8; 16 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut large_buf);
+    std::fs::write(job_dir.join("big.bin"), &large_buf)?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    struct DropOnFirstLargeChunk {
+        conn: Mutex<Option<quinn::Connection>>,
+    }
+    impl TransferObserver for DropOnFirstLargeChunk {
+        fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
+            if bytes > SMALL_FILE_THRESHOLD
+                && let Some(conn) = self.conn.lock().unwrap().take()
+            {
+                conn.close(0u32.into(), b"SimulatedOverlapDrop");
+            }
+        }
+    }
+
+    let drop_obs = Arc::new(DropOnFirstLargeChunk {
+        conn: Mutex::new(Some(client.get_connection())),
+    });
+
+    client
+        .process_chunks(drop_obs, Arc::new(AtomicBool::new(false)))
+        .await?;
+
+    // Drain the ConnectionLoss notification from the dropped connection, then wait for completion
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), done_rx.recv()).await? {
+            Some(Ok(())) => break,
+            Some(Err(_)) => continue,
+            None => anyhow::bail!("Receiver channel closed before completion"),
+        }
+    }
+
+    let recv_job = dest_dir.path().join("reconnect_overlap");
+    assert!(file_diff::diff(
+        job_dir.join("big.bin").to_str().unwrap(),
+        recv_job.join("big.bin").to_str().unwrap(),
+    ));
+    for i in [0, 250, small_count - 1] {
+        assert_eq!(
+            std::fs::read(recv_job.join(format!("s_{i}.bin")))?,
+            small_payload
+        );
+    }
+
+    server_handle.abort();
+    Ok(())
+}

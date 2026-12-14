@@ -253,11 +253,13 @@ impl ReceiverDaemon {
                                                     // Timed out or connection not yet closed — fall back
                                                     // to the original error-based classification.
                                                     Err(_) => {
-                                                        if is_connection_error(&e) {
+                                                        let classification = if is_connection_error(&e) {
                                                             TransferError::ConnectionLoss
                                                         } else {
                                                             TransferError::Other(e.to_string())
-                                                        }
+                                                        };
+                                                        connection.close(classification.to_code().into(), b"");
+                                                        classification
                                                     }
                                                 };
                                                 observer_clone.on_transfer_failed(transfer_id, &classification);
@@ -398,6 +400,8 @@ impl PendingTransfer {
         match self.request.payload {
             TransferPayload::Files(manifest) => {
                 let job_name = manifest.job_name.clone();
+                let small_sizes: Vec<u64> = manifest.small_files.iter().map(|f| f.size).collect();
+                let small_full_size: u64 = small_sizes.iter().sum();
 
                 let target_dir_clone = target_dir.to_path_buf();
                 let (instructions, staging, small_files_state) =
@@ -408,7 +412,15 @@ impl PendingTransfer {
 
                 staging.clone().prepare_destination(&instructions).await?;
 
-                let (total_remaining_size, total_full_size, large_file_states) =
+                let small_remaining_size: u64 = small_sizes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &sz)| {
+                        (!small_files_state.0.get(i).is_some_and(|v| *v)).then_some(sz)
+                    })
+                    .sum();
+
+                let (large_remaining_size, large_full_size, large_file_states) =
                     instructions.iter().fold(
                         (0, 0, HashMap::new()),
                         |(remaining, full, mut states), ins| {
@@ -420,6 +432,8 @@ impl PendingTransfer {
                             )
                         },
                     );
+                let total_remaining_size = large_remaining_size + small_remaining_size;
+                let total_full_size = large_full_size + small_full_size;
 
                 if !Self::is_space_available(total_remaining_size, target_dir).await {
                     let _ = staging.cleanup();
@@ -498,8 +512,6 @@ impl Receiver {
         file_count: u64,
         tx: std::sync::mpsc::SyncSender<SmallFilePayload>,
         cancel_token: CancellationToken,
-        perf_parse: Option<Arc<crate::PerfStage>>,
-        perf_send: Option<Arc<crate::PerfStage>>,
     ) -> anyhow::Result<()> {
         for _ in 0..file_count {
             tokio::select! {
@@ -508,7 +520,6 @@ impl Receiver {
                 }
 
                 res = async {
-                    let perf_start = perf_parse.as_ref().map(|_| std::time::Instant::now());
                     let path_len = reader.read_u64().await? as usize;
                     let mut path_buf = vec![0u8; path_len];
                     reader.read_exact(&mut path_buf).await?;
@@ -524,10 +535,6 @@ impl Receiver {
                     let mut data = vec![0u8; data_len];
                     reader.read_exact(&mut data).await?;
 
-                    if let (Some(stage), Some(start)) = (&perf_parse, perf_start) {
-                        stage.add(start);
-                    }
-                    let perf_send_start = perf_send.as_ref().map(|_| std::time::Instant::now());
                     if tx
                         .send(SmallFilePayload {
                             relative_path,
@@ -538,9 +545,6 @@ impl Receiver {
                     {
                         anyhow::bail!("Disk writer worker disconnected prematurely");
                     }
-                    if let (Some(stage), Some(start)) = (&perf_send, perf_send_start) {
-                        stage.add(start);
-                    }
 
                     anyhow::Ok(())
                 } => res?
@@ -550,12 +554,12 @@ impl Receiver {
     }
 
     async fn process_small_files(
-        &self,
+        mut recv: quinn::RecvStream,
+        staging: Arc<TransferStaging>,
+        transfer_id: Uuid,
         cancel_token: CancellationToken,
-        observer: &Arc<dyn TransferObserver>,
+        observer: Arc<dyn TransferObserver>,
     ) -> anyhow::Result<()> {
-        let mut recv = self.connection.accept_uni().await?;
-
         let file_count = match recv.read_u64().await {
             Ok(count) => count,
             Err(_) => return Ok(()),
@@ -566,49 +570,22 @@ impl Receiver {
 
         let (tx, rx) =
             std::sync::mpsc::sync_channel::<SmallFilePayload>(crate::SMALL_FILES_CHANNEL_CAPACITY);
-        let staging = self.staging.clone();
-        let observer_clone = observer.clone();
-        let transfer_id = self.transfer_id;
 
-        let perf_parse = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
-        let perf_send = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
-        let perf_disk = crate::perf_enabled().then(|| Arc::new(crate::PerfStage::new()));
-
-        let disk_perf = perf_disk.clone();
         let disk_handle = std::thread::spawn(move || {
-            crate::disk::write_small_files_to_disk(
-                rx,
-                staging,
-                observer_clone,
-                transfer_id,
-                disk_perf,
-            )
+            crate::disk::write_small_files_to_disk(rx, staging, observer, transfer_id)
         });
 
-        let net_res = Self::read_small_files_from_stream(
-            &mut reader,
-            file_count,
-            tx.clone(),
-            cancel_token,
-            perf_parse.clone(),
-            perf_send.clone(),
-        )
-        .await;
+        let net_res =
+            Self::read_small_files_from_stream(&mut reader, file_count, tx.clone(), cancel_token)
+                .await;
         drop(tx);
 
-        let disk_res = disk_handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("Disk writer thread panicked"))?;
-
-        if let Some(stage) = &perf_parse {
-            stage.report("receiver small-file parse (stream reads)");
-        }
-        if let Some(stage) = &perf_send {
-            stage.report("receiver small-file channel send (backpressure wait)");
-        }
-        if let Some(stage) = &perf_disk {
-            stage.report("receiver small-file disk write (mkdir+write+utime+observer)");
-        }
+        let disk_res = tokio::task::spawn_blocking(move || {
+            disk_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Disk writer thread panicked"))
+        })
+        .await??;
 
         net_res?;
         disk_res?;
@@ -621,9 +598,28 @@ impl Receiver {
         cancel_token: CancellationToken,
         observer: &Arc<dyn TransferObserver>,
     ) -> anyhow::Result<()> {
-        self.process_small_files(cancel_token.clone(), observer)
-            .await?;
-        self.process_large_files(cancel_token).await
+        let small_recv = self.connection.accept_uni().await?;
+        let staging = self.staging.clone();
+        let connection = self.connection.clone();
+
+        let small_fut = Self::process_small_files(
+            small_recv,
+            staging.clone(),
+            self.transfer_id,
+            cancel_token.clone(),
+            observer.clone(),
+        );
+        let large_fut = self.process_large_files(cancel_token);
+        tokio::try_join!(small_fut, large_fut)?;
+
+        tokio::task::spawn_blocking(move || {
+            let _ = staging.cleanup();
+        })
+        .await?;
+
+        connection.close(0u32.into(), b"");
+
+        Ok(())
     }
 
     async fn process_large_files(self, cancel_token: CancellationToken) -> anyhow::Result<()> {
@@ -748,13 +744,6 @@ impl Receiver {
         if let Some(e) = first_error {
             return Err(e);
         }
-
-        tokio::task::spawn_blocking(move || {
-            let _ = self.staging.cleanup();
-        })
-        .await?;
-
-        self.connection.close(0u32.into(), b"");
 
         anyhow::Ok(())
     }
