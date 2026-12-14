@@ -1,6 +1,6 @@
 pub const SERVER_PORT: u16 = 6967;
-pub const CHUNK_SIZE: u32 = 4 * 1024 * 1024;
-pub const MAX_REQUEST_SIZE: u64 = 64 * 1024 * 1024;
+pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_REQUEST_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_CONCURRENT_STREAMS: u16 = 34;
 pub const SERVICE_TYPE: &str = "_tensou._udp.local.";
 pub const STAGING_DIR_NAME: &str = ".tensou";
@@ -31,6 +31,18 @@ pub const QUIC_KEEP_ALIVE_INTERVAL_SECS: u64 = 10;
 pub type FileId = usize;
 pub type TransferId = u32;
 pub type ChunkIndex = u64;
+
+static TRANSPORT: std::sync::OnceLock<config::TransportConfig> = std::sync::OnceLock::new();
+
+/// Initialize the process-wide transport configuration (first call wins).
+pub fn init_transport(cfg: config::TransportConfig) {
+    let _ = TRANSPORT.set(cfg);
+}
+
+/// Returns the active transport configuration, falling back to `TransportConfig::default()`.
+pub fn transport() -> &'static config::TransportConfig {
+    TRANSPORT.get_or_init(config::TransportConfig::default)
+}
 
 pub mod config;
 pub mod crypto;

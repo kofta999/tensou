@@ -1,5 +1,5 @@
 use crate::{
-    ChunkIndex, FileId, MAX_CONCURRENT_STREAMS, MAX_REQUEST_SIZE,
+    ChunkIndex, FileId,
     disk::{SendSession, SmallFileSendTask},
     net::{connection_manager::ConnectionManager, is_connection_error},
     protocol::{
@@ -110,7 +110,9 @@ impl Sender {
         };
 
         log::info!("Transfer accepted. Reading remote states...");
-        let buf = recv.read_to_end(MAX_REQUEST_SIZE as usize).await?;
+        let buf = recv
+            .read_to_end(crate::transport().max_request_size)
+            .await?;
         let (remote_large_file_states, remote_small_files_state): (HashMap<FileId, State>, State) =
             rmp_serde::from_slice(&buf)?;
         log::debug!("Successfully loaded remote transfer state.");
@@ -304,7 +306,7 @@ impl Sender {
         observer: Arc<dyn TransferObserver>,
     ) -> anyhow::Result<()> {
         let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<SmallFileSendTask>>(
-            crate::SMALL_FILES_CHANNEL_CAPACITY,
+            crate::transport().small_file_channel_capacity,
         );
         crate::disk::spawn_parallel_small_file_readers(targets, cancel_token, tx);
 
@@ -333,7 +335,7 @@ impl Sender {
         let mut in_flight = JoinSet::new();
 
         // Fill initial window
-        for _ in 0..MAX_CONCURRENT_STREAMS {
+        for _ in 0..crate::transport().max_concurrent_streams {
             if let Some((fid, cid)) = tasks.next() {
                 self.spawn_chunk(&mut in_flight, fid, cid, observer);
             }
@@ -422,7 +424,9 @@ impl Sender {
             anyhow::bail!("Receiver rejected reconnect");
         }
 
-        let buf = recv.read_to_end(MAX_REQUEST_SIZE as usize).await?;
+        let buf = recv
+            .read_to_end(crate::transport().max_request_size)
+            .await?;
         Ok(rmp_serde::from_slice(&buf)?)
     }
 

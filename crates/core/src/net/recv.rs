@@ -1,6 +1,5 @@
 use crate::{
-    CHUNK_SIZE, FileId, MAX_CONCURRENT_STREAMS, MAX_REQUEST_SIZE, QUIC_ESTABLISH_CONN_TIMEOUT_SECS,
-    QUIC_RECEIVE_WINDOW, QUIC_STREAM_RECEIVE_WINDOW, REQUEST_READ_TIMEOUT_SECS,
+    FileId,
     config::Config,
     discovery,
     disk::{ReceiveSession, SmallFilePayload, TransferStaging},
@@ -142,7 +141,7 @@ impl ReceiverDaemon {
 
         let handler = async move {
             let connection = match timeout(
-                Duration::from_secs(QUIC_ESTABLISH_CONN_TIMEOUT_SECS),
+                Duration::from_secs(crate::transport().quic_establish_conn_timeout_secs),
                 incoming,
             )
             .await
@@ -161,7 +160,7 @@ impl ReceiverDaemon {
             let peer = connection.remote_address();
 
             match timeout(
-                Duration::from_secs(REQUEST_READ_TIMEOUT_SECS),
+                Duration::from_secs(crate::transport().quic_request_read_timeout_secs),
                 PendingTransfer::read_request(connection.clone()),
             )
             .await
@@ -238,7 +237,8 @@ impl ReceiverDaemon {
                                                 log::error!("Transfer chunk processing error: {e}");
                                                 let classification = match tokio::time::timeout(
                                                     std::time::Duration::from_millis(
-                                                        crate::CONNECTION_CLOSED_CHECK_TIMEOUT_MS,
+                                                        crate::transport()
+                                                            .connection_closed_check_timeout_ms,
                                                     ),
                                                     connection.closed(),
                                                 )
@@ -325,15 +325,15 @@ impl ReceiverDaemon {
         let priv_key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 
         let mut transport_config = TransportConfig::default();
-        transport_config.max_concurrent_uni_streams(MAX_CONCURRENT_STREAMS.into());
-        transport_config.stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW.into());
-        transport_config.receive_window(QUIC_RECEIVE_WINDOW.into());
+        let tc = crate::transport();
+        transport_config.max_concurrent_uni_streams(tc.max_concurrent_streams.into());
+        transport_config.stream_receive_window(tc.quic_stream_receive_window.into());
+        transport_config.receive_window(tc.quic_receive_window.into());
         transport_config.max_idle_timeout(Some(quinn::IdleTimeout::try_from(
-            Duration::from_secs(crate::QUIC_IDLE_TIMEOUT_SECS),
+            Duration::from_secs(tc.quic_idle_timeout_secs),
         )?));
-        transport_config.keep_alive_interval(Some(Duration::from_secs(
-            crate::QUIC_KEEP_ALIVE_INTERVAL_SECS,
-        )));
+        transport_config
+            .keep_alive_interval(Some(Duration::from_secs(tc.quic_keep_alive_interval_secs)));
 
         let mut server_config =
             ServerConfig::with_single_cert(vec![cert_der.clone()], priv_key.into())?;
@@ -362,7 +362,9 @@ impl PendingTransfer {
         );
         let (send_stream, mut recv_stream) = connection.accept_bi().await?;
 
-        let buf = recv_stream.read_to_end(MAX_REQUEST_SIZE as usize).await?;
+        let buf = recv_stream
+            .read_to_end(crate::transport().max_request_size)
+            .await?;
         let request: TransferRequest = rmp_serde::from_slice(&buf)?;
 
         Ok(Self {
@@ -565,11 +567,12 @@ impl Receiver {
             Err(_) => return Ok(()),
         };
 
+        let tc = crate::transport();
         let mut reader =
-            tokio::io::BufReader::with_capacity(crate::SMALL_FILES_NETWORK_BUFFER_SIZE, recv);
+            tokio::io::BufReader::with_capacity(tc.small_files_network_buffer_size, recv);
 
         let (tx, rx) =
-            std::sync::mpsc::sync_channel::<SmallFilePayload>(crate::SMALL_FILES_CHANNEL_CAPACITY);
+            std::sync::mpsc::sync_channel::<SmallFilePayload>(tc.small_file_channel_capacity);
 
         let disk_handle = std::thread::spawn(move || {
             crate::disk::write_small_files_to_disk(rx, staging, observer, transfer_id)
@@ -625,7 +628,9 @@ impl Receiver {
     async fn process_large_files(self, cancel_token: CancellationToken) -> anyhow::Result<()> {
         log::info!("Receiver: starting process_chunks");
         let mut join_set = tokio::task::JoinSet::new();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS.into()));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(
+            crate::transport().max_concurrent_streams.into(),
+        ));
 
         log::debug!("Receiver: waiting to accept uni stream for chunk count");
         let mut recv = self.connection.accept_uni().await?;
@@ -667,7 +672,9 @@ impl Receiver {
                         chunk_stream.read_exact(&mut header_buf).await?;
                         let header: ChunkHeader = rmp_serde::from_slice(&header_buf)?;
 
-                        let data_buf = chunk_stream.read_to_end(CHUNK_SIZE as usize).await?;
+                        let data_buf = chunk_stream
+                            .read_to_end(crate::transport().chunk_size)
+                            .await?;
                         let session = sessions_clone
                             .get(&header.file_id)
                             .ok_or_else(|| anyhow::anyhow!("Invalid file_id from client"))?;

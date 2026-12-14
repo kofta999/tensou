@@ -2,7 +2,7 @@ use crate::disk::{SendSession, TransferStaging};
 use crate::protocol::{JobInstruction, Manifest, State};
 use crate::protocol::{Metadata, TransferMode};
 use crate::util::{generate_job_name, is_safe_relative_path};
-use crate::{CHUNK_SIZE, FileId, SMALL_FILE_THRESHOLD, STAGING_DIR_NAME};
+use crate::{FileId, STAGING_DIR_NAME};
 use anyhow::bail;
 use bitvec::order::Lsb0;
 use bitvec::vec::BitVec;
@@ -289,7 +289,7 @@ pub fn build(paths: &[PathBuf]) -> anyhow::Result<(Manifest, SendSessionMap, Sma
                 .expect("Skip metadata is disabled in default options")?;
             let metadata = Metadata {
                 file_id: file_id_counter,
-                chunk_size: CHUNK_SIZE.into(),
+                chunk_size: crate::transport().chunk_size as u64,
                 relative_path: path.strip_prefix(parent)?.to_string_lossy().into_owned(),
                 size: fs_metadata.len(),
                 modified: fs_metadata
@@ -299,7 +299,7 @@ pub fn build(paths: &[PathBuf]) -> anyhow::Result<(Manifest, SendSessionMap, Sma
                     .as_secs(),
             };
 
-            if metadata.size <= SMALL_FILE_THRESHOLD {
+            if metadata.size <= crate::transport().small_file_threshold {
                 small_files_paths.insert(file_id_counter, path);
                 small_files.push(metadata);
             } else {

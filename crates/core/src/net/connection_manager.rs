@@ -107,14 +107,15 @@ impl ConnectionManager {
             .with_no_client_auth();
 
         let mut transport_config = quinn::TransportConfig::default();
-        transport_config.max_concurrent_uni_streams(crate::MAX_CONCURRENT_STREAMS.into());
-        transport_config.stream_receive_window(crate::QUIC_STREAM_RECEIVE_WINDOW.into());
-        transport_config.receive_window(crate::QUIC_RECEIVE_WINDOW.into());
+        let tc = crate::transport();
+        transport_config.max_concurrent_uni_streams(tc.max_concurrent_streams.into());
+        transport_config.stream_receive_window(tc.quic_stream_receive_window.into());
+        transport_config.receive_window(tc.quic_receive_window.into());
         transport_config.max_idle_timeout(Some(quinn::IdleTimeout::try_from(
-            std::time::Duration::from_secs(crate::QUIC_IDLE_TIMEOUT_SECS),
+            std::time::Duration::from_secs(tc.quic_idle_timeout_secs),
         )?));
         transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(
-            crate::QUIC_KEEP_ALIVE_INTERVAL_SECS,
+            tc.quic_keep_alive_interval_secs,
         )));
 
         let mut client_cfg =
