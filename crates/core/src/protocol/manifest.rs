@@ -279,7 +279,6 @@ pub fn build(paths: &[PathBuf]) -> anyhow::Result<(Manifest, SendSessionMap, Sma
             dua_core::Options::default(),
             |_| true,
         )
-        .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type.is_file())
         {
