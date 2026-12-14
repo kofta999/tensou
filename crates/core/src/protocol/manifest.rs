@@ -8,7 +8,6 @@ use bitvec::order::Lsb0;
 use bitvec::vec::BitVec;
 use std::path::PathBuf;
 use std::{collections::HashMap, path::Path, sync::Arc};
-use walkdir::WalkDir;
 
 fn get_unique_paths(
     manifest: &Manifest,
@@ -269,20 +268,29 @@ pub fn build(paths: &[PathBuf]) -> anyhow::Result<(Manifest, SendSessionMap, Sma
             .parent()
             .ok_or_else(|| anyhow::anyhow!("No parent directory"))?;
 
-        for entry in WalkDir::new(path)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2);
+
+        for entry in dua_core::walk(
+            path,
+            threads,
+            dua_core::Order::Completion,
+            dua_core::Options::default(),
+            |_| true,
+        )
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type.is_file())
         {
-            let fs_metadata = entry.metadata()?;
+            let path = entry.path();
+            let fs_metadata = entry
+                .metadata
+                .expect("Skip metadata is disabled in default options")?;
             let metadata = Metadata {
                 file_id: file_id_counter,
                 chunk_size: CHUNK_SIZE.into(),
-                relative_path: entry
-                    .path()
-                    .strip_prefix(parent)?
-                    .to_string_lossy()
-                    .into_owned(),
+                relative_path: path.strip_prefix(parent)?.to_string_lossy().into_owned(),
                 size: fs_metadata.len(),
                 modified: fs_metadata
                     .modified()?
@@ -292,12 +300,12 @@ pub fn build(paths: &[PathBuf]) -> anyhow::Result<(Manifest, SendSessionMap, Sma
             };
 
             if metadata.size <= SMALL_FILE_THRESHOLD {
-                small_files_paths.insert(file_id_counter, entry.path().to_path_buf());
+                small_files_paths.insert(file_id_counter, path);
                 small_files.push(metadata);
             } else {
                 sessions.insert(
                     file_id_counter,
-                    Arc::new(SendSession::new(metadata.clone(), entry.path())?),
+                    Arc::new(SendSession::new(metadata.clone(), &path)?),
                 );
 
                 large_files.push(metadata);
