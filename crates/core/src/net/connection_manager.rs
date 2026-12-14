@@ -110,6 +110,12 @@ impl ConnectionManager {
         transport_config.max_concurrent_uni_streams(crate::MAX_CONCURRENT_STREAMS.into());
         transport_config.stream_receive_window(crate::QUIC_STREAM_RECEIVE_WINDOW.into());
         transport_config.receive_window(crate::QUIC_RECEIVE_WINDOW.into());
+        transport_config.max_idle_timeout(Some(quinn::IdleTimeout::try_from(
+            std::time::Duration::from_secs(crate::QUIC_IDLE_TIMEOUT_SECS),
+        )?));
+        transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(
+            crate::QUIC_KEEP_ALIVE_INTERVAL_SECS,
+        )));
 
         let mut client_cfg =
             ClientConfig::new(Arc::new(QuicClientConfig::try_from(rustls_config)?));

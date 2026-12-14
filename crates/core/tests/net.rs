@@ -980,3 +980,580 @@ async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
     server_handle.abort();
     Ok(())
 }
+
+/// Perf fixture for the small-file pipeline (Step 0 of the small-file fixes).
+///
+/// Env knobs:
+/// - `TENSOU_PERF_SRC`: base dir for the source fixture (default: system temp)
+/// - `TENSOU_PERF_DEST`: base dir for the destination (default: system temp)
+/// - `TENSOU_PERF_FILES`: file count (default: 5000)
+/// - `TENSOU_PERF_SIZE`: bytes per file (default: 128, mimics League's tiny cache files)
+/// - `TENSOU_PERF_LAYOUT`: `one-dir` (default) or `many-dirs`
+/// - `TENSOU_PERF=1`: enables per-stage timing reports from tensou-core
+///
+/// Run with: `cargo test -p tensou-core --test net perf_small_files -- --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perf_small_files() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let num_files: usize = std::env::var("TENSOU_PERF_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    let file_size: usize = std::env::var("TENSOU_PERF_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    let many_dirs = std::env::var("TENSOU_PERF_LAYOUT").is_ok_and(|v| v == "many-dirs");
+
+    let src_base = std::env::var("TENSOU_PERF_SRC")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let dest_base = std::env::var("TENSOU_PERF_DEST")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let source_dir = match &src_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+    let dest_dir = match &dest_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+
+    let source_folder = source_dir.path().join("fixture");
+    std::fs::create_dir(&source_folder)?;
+    let content = vec![0xEEu8; file_size];
+    for i in 0..num_files {
+        let path = if many_dirs {
+            let sub = source_folder.join(format!("sub_{:03}", i % 200));
+            std::fs::create_dir_all(&sub)?;
+            sub.join(format!("file_{i}.bin"))
+        } else {
+            source_folder.join(format!("file_{i}.bin"))
+        };
+        std::fs::write(&path, &content)?;
+    }
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(TestObserver),
+    )
+    .await;
+
+    let start = std::time::Instant::now();
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_folder)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    let elapsed = start.elapsed();
+
+    let received = dest_dir.path().join("fixture");
+    let count = walkdir_count(&received);
+    assert_eq!(count, num_files, "received file count mismatch");
+
+    let total_bytes = num_files * file_size;
+    eprintln!(
+        "=== PERF files={} size={}B layout={} src={} dest={} elapsed={:.3?} ({:.0} files/s, {:.2} MB/s) ===",
+        num_files,
+        file_size,
+        if many_dirs { "many-dirs" } else { "one-dir" },
+        src_base
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "temp".into()),
+        dest_base
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "temp".into()),
+        elapsed,
+        num_files as f64 / elapsed.as_secs_f64(),
+        (total_bytes as f64 / 1024.0 / 1024.0) / elapsed.as_secs_f64(),
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
+fn walkdir_count(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+// ==== E2: GUI-mimicking observer (suspect: per-file on_chunk_transferred flood) ====
+
+enum GuiLikeEvent {
+    ChunkTransferred { transfer_id: String, bytes: u64 },
+}
+
+/// Mirrors `crates/gui/src/state.rs` GuiObserver::on_chunk_transferred:
+/// allocates a String and sends on an unbounded channel, per file.
+struct GuiLikeObserver {
+    tx: tokio::sync::mpsc::UnboundedSender<GuiLikeEvent>,
+    sent: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TransferObserver for GuiLikeObserver {
+    fn on_chunk_transferred(&self, transfer_id: Uuid, bytes: u64) {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.tx.send(GuiLikeEvent::ChunkTransferred {
+            transfer_id: transfer_id.to_string(),
+            bytes,
+        });
+    }
+}
+
+/// Mirrors the consumer in `crates/gui/src/background.rs::spawn_transfers`:
+/// one event at a time via select!, locks both transfer vecs per event,
+/// finds the transfer, accumulates bytes, flushes on a 33ms tick when dirty.
+/// (No Slint rendering — that part is already throttled to ~30fps there.)
+fn spawn_gui_like_consumer(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<GuiLikeEvent>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let processed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let flushes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let processed_c = processed.clone();
+    let flushes_c = flushes.clone();
+    let handle = tokio::spawn(async move {
+        let transfers: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let completed: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut active_dirty = false;
+        let mut completed_dirty = false;
+        loop {
+            tokio::select! {
+                maybe_event = rx.recv() => {
+                    let Some(event) = maybe_event else { break };
+                    // Lock both vecs per event, like background.rs:107-108
+                    let mut active = transfers.lock().unwrap();
+                    let _completed = completed.lock().unwrap();
+                    match event {
+                        GuiLikeEvent::ChunkTransferred { transfer_id, bytes } => {
+                            if let Some(t) = active.iter_mut().find(|x| x.0 == transfer_id) {
+                                t.1 += bytes;
+                            } else {
+                                active.push((transfer_id, bytes));
+                            }
+                        }
+                    }
+                    drop(active);
+                    drop(_completed);
+                    processed_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    active_dirty = true;
+                    completed_dirty = true;
+                }
+                _ = interval.tick() => {
+                    if active_dirty || completed_dirty {
+                        flushes_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        active_dirty = false;
+                        completed_dirty = false;
+                    }
+                }
+            }
+        }
+    });
+    (handle, processed, flushes)
+}
+
+fn create_tiny_fixture(
+    base: &std::path::Path,
+    num_files: usize,
+    file_size: usize,
+    many_dirs: bool,
+) -> anyhow::Result<std::path::PathBuf> {
+    let source_folder = base.join("fixture");
+    std::fs::create_dir(&source_folder)?;
+    let content = vec![0xEEu8; file_size];
+    for i in 0..num_files {
+        let path = if many_dirs {
+            let sub = source_folder.join(format!("sub_{:03}", i % 200));
+            std::fs::create_dir_all(&sub)?;
+            sub.join(format!("file_{i}.bin"))
+        } else {
+            source_folder.join(format!("file_{i}.bin"))
+        };
+        std::fs::write(&path, &content)?;
+    }
+    Ok(source_folder)
+}
+
+/// E2 A/B: same fixture/transfer as `perf_small_files`, but both sides use the
+/// GUI-mimicking observer + event consumer. Compare wall + stage times vs the
+/// no-op-observer `perf_small_files` run to convict or exonerate the observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let num_files: usize = std::env::var("TENSOU_PERF_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    let file_size: usize = std::env::var("TENSOU_PERF_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    let many_dirs = std::env::var("TENSOU_PERF_LAYOUT").is_ok_and(|v| v == "many-dirs");
+    let src_base = std::env::var("TENSOU_PERF_SRC")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let dest_base = std::env::var("TENSOU_PERF_DEST")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let source_dir = match &src_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+    let dest_dir = match &dest_base {
+        Some(base) => tempfile::tempdir_in(base)?,
+        None => tempdir()?,
+    };
+    let source_folder = create_tiny_fixture(source_dir.path(), num_files, file_size, many_dirs)?;
+
+    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<GuiLikeEvent>();
+    let (consumer_handle, processed, flushes) = spawn_gui_like_consumer(rx);
+    let receiver_observer: Arc<dyn TransferObserver> = Arc::new(GuiLikeObserver {
+        tx: tx.clone(),
+        sent: sent.clone(),
+    });
+    let sender_observer: Arc<dyn TransferObserver> = Arc::new(GuiLikeObserver {
+        tx,
+        sent: sent.clone(),
+    });
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        receiver_observer,
+    )
+    .await;
+
+    let start = std::time::Instant::now();
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_folder)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    client
+        .process_chunks(sender_observer, Arc::new(AtomicBool::new(false)))
+        .await?;
+    let elapsed = start.elapsed();
+
+    // How far behind is the GUI-like consumer when the transfer ends?
+    let sent_at_end = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let processed_at_end = processed.load(std::sync::atomic::Ordering::Relaxed);
+    let drain_start = std::time::Instant::now();
+    while processed.load(std::sync::atomic::Ordering::Relaxed) < sent_at_end
+        && drain_start.elapsed() < Duration::from_secs(10)
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let drained = processed.load(std::sync::atomic::Ordering::Relaxed) >= sent_at_end;
+
+    let received = dest_dir.path().join("fixture");
+    assert_eq!(
+        walkdir_count(&received),
+        num_files,
+        "received count mismatch"
+    );
+
+    eprintln!(
+        "=== PERF-GUI files={} size={}B layout={} elapsed={:.3?} ({:.0} files/s) observer: sent={} processed_at_end={} backlog_at_end={} drained={} catchup={:.1?} flushes={} ===",
+        num_files,
+        file_size,
+        if many_dirs { "many-dirs" } else { "one-dir" },
+        elapsed,
+        num_files as f64 / elapsed.as_secs_f64(),
+        sent_at_end,
+        processed_at_end,
+        sent_at_end - processed_at_end,
+        drained,
+        drain_start.elapsed(),
+        flushes.load(std::sync::atomic::Ordering::Relaxed),
+    );
+
+    server_handle.abort();
+    consumer_handle.abort();
+    Ok(())
+}
+
+/// Overlap test (a): 2,000 small files + multi-chunk large files transferred concurrently
+/// over loopback must arrive byte-perfect with `.tensou` cleaned up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mixed_overlap_byte_perfect() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("mixed_job");
+    std::fs::create_dir_all(job_dir.join("sub"))?;
+
+    let small_count = 2_000usize;
+    let small_payload = vec![0x42u8; 4096];
+    for i in 0..small_count {
+        std::fs::write(job_dir.join(format!("sub/s_{i}.bin")), &small_payload)?;
+    }
+
+    let mut large_a = vec![0u8; 12 * 1024 * 1024];
+    let mut large_b = vec![0u8; 10 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut large_a);
+    rand::rng().fill_bytes(&mut large_b);
+    std::fs::write(job_dir.join("large_a.bin"), &large_a)?;
+    std::fs::write(job_dir.join("large_b.bin"), &large_b)?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    let recv_job = dest_dir.path().join("mixed_job");
+    assert!(!recv_job.join(".tensou").exists());
+    assert!(file_diff::diff(
+        job_dir.join("large_a.bin").to_str().unwrap(),
+        recv_job.join("large_a.bin").to_str().unwrap(),
+    ));
+    assert!(file_diff::diff(
+        job_dir.join("large_b.bin").to_str().unwrap(),
+        recv_job.join("large_b.bin").to_str().unwrap(),
+    ));
+    for i in [0, 500, 1500, small_count - 1] {
+        assert_eq!(
+            std::fs::read(recv_job.join(format!("sub/s_{i}.bin")))?,
+            small_payload
+        );
+    }
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Overlap test (b): Slow small-file disk writes on the receiver must not block
+/// large-chunk streaming — large chunks must arrive before all small files finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tensou_core::SMALL_FILE_THRESHOLD;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("slow_small_job");
+    std::fs::create_dir_all(&job_dir)?;
+
+    let small_count = 400usize;
+    let small_payload = vec![0x33u8; 4096];
+    for i in 0..small_count {
+        std::fs::write(job_dir.join(format!("s_{i}.bin")), &small_payload)?;
+    }
+
+    let mut large_buf = vec![0u8; 16 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut large_buf);
+    std::fs::write(job_dir.join("big.bin"), &large_buf)?;
+
+    struct SlowSmallObserver {
+        small_done: AtomicUsize,
+        large_before_all_small: AtomicBool,
+        small_total: usize,
+        done_tx:
+            tokio::sync::mpsc::UnboundedSender<Result<(), tensou_core::protocol::TransferError>>,
+    }
+    impl TransferObserver for SlowSmallObserver {
+        fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
+            if bytes <= SMALL_FILE_THRESHOLD {
+                std::thread::sleep(Duration::from_millis(8));
+                self.small_done.fetch_add(1, Ordering::Relaxed);
+            } else if self.small_done.load(Ordering::Relaxed) < self.small_total {
+                self.large_before_all_small.store(true, Ordering::Relaxed);
+            }
+        }
+        fn on_transfer_complete(&self, _id: Uuid) {
+            let _ = self.done_tx.send(Ok(()));
+        }
+        fn on_transfer_failed(&self, _id: Uuid, error: &tensou_core::protocol::TransferError) {
+            let _ = self.done_tx.send(Err(error.clone()));
+        }
+    }
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let observer = Arc::new(SlowSmallObserver {
+        small_done: AtomicUsize::new(0),
+        large_before_all_small: AtomicBool::new(false),
+        small_total: small_count,
+        done_tx,
+    });
+
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        observer.clone(),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    assert!(
+        observer.large_before_all_small.load(Ordering::Relaxed),
+        "Large chunks should arrive while small files are still writing"
+    );
+    assert!(file_diff::diff(
+        job_dir.join("big.bin").to_str().unwrap(),
+        dest_dir
+            .path()
+            .join("slow_small_job/big.bin")
+            .to_str()
+            .unwrap(),
+    ));
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Overlap test (c): Dropping the connection mid-overlap must reconnect and resume
+/// both small and large files byte-perfectly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_overlap_reconnect_mid_transfer_resumes_byte_perfect() -> anyhow::Result<()> {
+    use tensou_core::SMALL_FILE_THRESHOLD;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("reconnect_overlap");
+    std::fs::create_dir_all(&job_dir)?;
+
+    let small_count = 500usize;
+    let small_payload = vec![0x5Au8; 4096];
+    for i in 0..small_count {
+        std::fs::write(job_dir.join(format!("s_{i}.bin")), &small_payload)?;
+    }
+
+    let mut large_buf = vec![0u8; 16 * 1024 * 1024];
+    rand::rng().fill_bytes(&mut large_buf);
+    std::fs::write(job_dir.join("big.bin"), &large_buf)?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+
+    struct DropOnFirstLargeChunk {
+        conn: Mutex<Option<quinn::Connection>>,
+    }
+    impl TransferObserver for DropOnFirstLargeChunk {
+        fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
+            if bytes > SMALL_FILE_THRESHOLD
+                && let Some(conn) = self.conn.lock().unwrap().take()
+            {
+                conn.close(0u32.into(), b"SimulatedOverlapDrop");
+            }
+        }
+    }
+
+    let drop_obs = Arc::new(DropOnFirstLargeChunk {
+        conn: Mutex::new(Some(client.get_connection())),
+    });
+
+    client
+        .process_chunks(drop_obs, Arc::new(AtomicBool::new(false)))
+        .await?;
+
+    // Drain the ConnectionLoss notification from the dropped connection, then wait for completion
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), done_rx.recv()).await? {
+            Some(Ok(())) => break,
+            Some(Err(_)) => continue,
+            None => anyhow::bail!("Receiver channel closed before completion"),
+        }
+    }
+
+    let recv_job = dest_dir.path().join("reconnect_overlap");
+    assert!(file_diff::diff(
+        job_dir.join("big.bin").to_str().unwrap(),
+        recv_job.join("big.bin").to_str().unwrap(),
+    ));
+    for i in [0, 250, small_count - 1] {
+        assert_eq!(
+            std::fs::read(recv_job.join(format!("s_{i}.bin")))?,
+            small_payload
+        );
+    }
+
+    server_handle.abort();
+    Ok(())
+}

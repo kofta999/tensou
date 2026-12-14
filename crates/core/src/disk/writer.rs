@@ -6,9 +6,10 @@ use crate::{
         State, TransferObserver,
     },
 };
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    fs,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -26,24 +27,45 @@ pub struct SmallFilePayload {
     pub data: Vec<u8>,
 }
 
+fn write_one_small_file(
+    payload: &SmallFilePayload,
+    staging: &TransferStaging,
+    created_dirs: &mut HashSet<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    let final_path = staging.final_path(&payload.relative_path);
+    if let Some(parent) = final_path.parent()
+        && !created_dirs.contains(parent)
+    {
+        staging.create_file_destination_dir(&payload.relative_path)?;
+        created_dirs.insert(parent.to_path_buf());
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&final_path)?;
+    file.write_all(&payload.data)?;
+    let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(payload.modified));
+    Ok(())
+}
+
 pub fn write_small_files_to_disk(
     rx: std::sync::mpsc::Receiver<SmallFilePayload>,
     staging: Arc<TransferStaging>,
     observer: Arc<dyn TransferObserver>,
     transfer_id: Uuid,
 ) -> anyhow::Result<()> {
+    // Cache parent dirs already created so redundant create_dir_all syscalls
+    // don't multiply filesystem/antivirus filter work across thousands of files.
+    let mut created_dirs = HashSet::new();
+
     while let Ok(payload) = rx.recv() {
         let data_len = payload.data.len() as u64;
-        let final_path = staging.final_path(&payload.relative_path);
-        staging.create_file_destination_dir(&payload.relative_path)?;
-        std::fs::write(&final_path, &payload.data)?;
-
-        if let Ok(f) = std::fs::File::open(&final_path) {
-            let _ = f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(payload.modified));
-        }
-
+        write_one_small_file(&payload, &staging, &mut created_dirs)?;
         observer.on_chunk_transferred(transfer_id, data_len);
     }
+
     Ok(())
 }
 
@@ -193,7 +215,11 @@ impl ReceiveSessionInner {
     }
 
     async fn commit(&self) -> anyhow::Result<()> {
-        *self.file.lock().await = None;
+        if let Some(f) = self.file.lock().await.take() {
+            f.into_std().await.set_modified(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(self.metadata.modified),
+            )?;
+        }
 
         let state_path = self.staging.state_path(&self.metadata.relative_path);
         if state_path.exists() {
@@ -218,13 +244,6 @@ impl ReceiveSessionInner {
                 "File {:?} is small, already written to final path",
                 final_path
             );
-        }
-
-        if let Ok(f) = fs::File::open(&final_path)
-            && let Err(e) =
-                f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(self.metadata.modified))
-        {
-            log::warn!("Failed to set mtime for {:?}: {}", final_path, e);
         }
 
         Ok(())

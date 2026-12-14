@@ -2,10 +2,67 @@ use crate::{SERVICE_TYPE, config::Config};
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{sync::mpsc, time};
+
+fn sanitize_mdns_hostname(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().min(63));
+    let mut prev_hyphen = true; // trims leading hyphens
+
+    for ch in name.chars() {
+        if out.len() >= 63 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_hyphen = false;
+        } else if !prev_hyphen {
+            out.push('-');
+            prev_hyphen = true;
+        }
+    }
+
+    while out.ends_with('-') {
+        out.pop();
+    }
+
+    if out.is_empty() {
+        "tensou-device".to_string()
+    } else {
+        out
+    }
+}
+
+fn ipv4_priority(ip: Ipv4Addr) -> u8 {
+    let [a, b, ..] = ip.octets();
+    if ip.is_link_local() {
+        // 169.254.0.0/16 (APIPA): direct Ethernet cable-to-cable link — prefer over Wi-Fi/LAN
+        5
+    } else if a == 192 && b == 168 {
+        4
+    } else if a == 10 {
+        3
+    } else if a == 172 && (16..=31).contains(&b) {
+        // Prefer 172.16.x.x slightly less than 192.168/10 due to Docker/WSL virtual bridges
+        2
+    } else if !ip.is_loopback() && !ip.is_unspecified() {
+        1
+    } else {
+        0
+    }
+}
+
+fn select_best_ipv4<'a>(addrs: impl IntoIterator<Item = &'a ScopedIp>) -> Option<Ipv4Addr> {
+    addrs
+        .into_iter()
+        .filter_map(|ip| match ip {
+            ScopedIp::V4(v4) => Some(*v4.addr()),
+            _ => None,
+        })
+        .max_by_key(|ip| ipv4_priority(*ip))
+}
 
 #[derive(Debug)]
 pub enum DiscoveryEvent {
@@ -23,9 +80,13 @@ pub struct DiscoveredDevice {
 
 pub fn register_service(config: &Config) -> anyhow::Result<ServiceDaemon> {
     let daemon = ServiceDaemon::new()?;
-    let hostname = config.display_name.clone();
-    let instance_name = config.display_name.clone();
-    let hostname_fqdn = format!("{}.local.", hostname.to_lowercase());
+    let instance_name = if config.display_name.trim().is_empty() {
+        "Tensou Device"
+    } else {
+        config.display_name.as_str()
+    };
+    let host_label = sanitize_mdns_hostname(&config.display_name);
+    let hostname_fqdn = format!("{host_label}.local.");
 
     let mut props = HashMap::new();
 
@@ -35,7 +96,7 @@ pub fn register_service(config: &Config) -> anyhow::Result<ServiceDaemon> {
 
     let service_info = ServiceInfo::new(
         SERVICE_TYPE,
-        &instance_name,
+        instance_name,
         &hostname_fqdn,
         "",
         config.listen_port,
@@ -44,9 +105,9 @@ pub fn register_service(config: &Config) -> anyhow::Result<ServiceDaemon> {
     .enable_addr_auto();
 
     log::info!(
-        "Registering mDNS service: {} ({}.local.) on port {}",
+        "Registering mDNS service: {} ({}) on port {}",
         instance_name,
-        hostname.to_lowercase(),
+        hostname_fqdn,
         config.listen_port
     );
     daemon.register(service_info)?;
@@ -79,8 +140,8 @@ pub async fn scan_for_receivers(
             Ok(event) = receiver.recv_async() => {
                 match event {
                     ServiceEvent::ServiceResolved(info) => {
-                        if let Some(ScopedIp::V4(addr)) = info.get_addresses().iter().find(|ip| ip.is_ipv4()) {
-                            let socket_addr = SocketAddr::new(IpAddr::V4(*addr.addr()), info.port);
+                        if let Some(ip) = select_best_ipv4(info.get_addresses()) {
+                            let socket_addr = SocketAddr::new(IpAddr::V4(ip), info.port);
                             let fullname = info.get_fullname().to_string();
 
                             let device_uuid = info.get_properties().get_property_val_str("device_uuid").unwrap_or_default().to_string();
@@ -140,6 +201,34 @@ pub async fn scan_for_receivers(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_hostname_handles_spaces_symbols_and_empty() {
+        assert_eq!(
+            sanitize_mdns_hostname("Kofta's MacBook Pro"),
+            "kofta-s-macbook-pro"
+        );
+        assert_eq!(sanitize_mdns_hostname("  ---My.PC---  "), "my-pc");
+        assert_eq!(sanitize_mdns_hostname("   "), "tensou-device");
+        assert_eq!(sanitize_mdns_hostname(&"a".repeat(80)).len(), 63);
+    }
+
+    #[test]
+    fn ipv4_priority_prefers_direct_cable_then_lan_over_virtual() {
+        let cable_apipa = Ipv4Addr::new(169, 254, 1, 2);
+        let lan = Ipv4Addr::new(192, 168, 1, 42);
+        let corp = Ipv4Addr::new(10, 0, 0, 5);
+        let docker = Ipv4Addr::new(172, 17, 0, 1);
+        let cgnat = Ipv4Addr::new(100, 64, 0, 1);
+        let loopback = Ipv4Addr::new(127, 0, 0, 1);
+
+        assert!(ipv4_priority(cable_apipa) > ipv4_priority(lan));
+        assert!(ipv4_priority(lan) > ipv4_priority(corp));
+        assert!(ipv4_priority(corp) > ipv4_priority(docker));
+        assert!(ipv4_priority(docker) > ipv4_priority(cgnat));
+        assert!(ipv4_priority(cgnat) > ipv4_priority(loopback));
+    }
     // use crate::config;
 
     // use super::*;

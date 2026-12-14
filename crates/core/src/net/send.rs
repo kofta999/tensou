@@ -135,11 +135,29 @@ impl Sender {
                 total += session.get_chunk_size(chunk_idx);
             }
         }
+        if !self.is_small_files_done
+            && let TransferPayload::Files(Manifest { small_files, .. }) = &self.request.payload
+        {
+            total += small_files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    (!self.remote_small_files_state.0.get(i).is_some_and(|v| *v)).then_some(f.size)
+                })
+                .sum::<u64>();
+        }
         total
     }
 
     pub fn get_total_bytes(&self) -> u64 {
-        self.sessions.values().map(|s| s.get_metadata().size).sum()
+        let large_bytes: u64 = self.sessions.values().map(|s| s.get_metadata().size).sum();
+        let small_bytes: u64 =
+            if let TransferPayload::Files(Manifest { small_files, .. }) = &self.request.payload {
+                small_files.iter().map(|f| f.size).sum()
+            } else {
+                0
+            };
+        large_bytes + small_bytes
     }
 
     pub fn get_bytes_done(&self) -> u64 {
@@ -167,18 +185,45 @@ impl Sender {
     ) -> anyhow::Result<()> {
         log::info!("Sender: starting process_chunks loop");
         loop {
-            log::info!("Sender: starting small files transfer");
+            log::info!("Sender: starting concurrent small + large transfer");
+            let small_done = Arc::new(AtomicBool::new(false));
             let res: anyhow::Result<()> = async {
-                self.stream_small_files(&observer).await?;
-                self.is_small_files_done = true;
+                let small_stream = self.open_small_stream().await?;
                 let task_list = self.flatten();
                 log::info!(
                     "Sender: flatten() returned {} chunks to transfer",
                     task_list.len()
                 );
-                self.stream_chunks(task_list, &observer).await
+
+                let small_done_c = small_done.clone();
+                let cancel_token = self.cancel_token.clone();
+                let transfer_id = self.transfer_id;
+                let observer_c = observer.clone();
+
+                let small_fut = async move {
+                    if let Some((stream, targets)) = small_stream {
+                        Self::stream_small_files_on(
+                            stream,
+                            targets,
+                            cancel_token,
+                            transfer_id,
+                            observer_c,
+                        )
+                        .await?;
+                    }
+                    small_done_c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    anyhow::Ok(())
+                };
+
+                let large_fut = self.stream_chunks(task_list, &observer);
+                tokio::try_join!(small_fut, large_fut)?;
+                Ok(())
             }
             .await;
+
+            if small_done.load(std::sync::atomic::Ordering::Relaxed) {
+                self.is_small_files_done = true;
+            }
 
             match res {
                 Ok(()) => {
@@ -216,40 +261,54 @@ impl Sender {
         Ok(())
     }
 
-    async fn stream_small_files(&self, observer: &Arc<dyn TransferObserver>) -> anyhow::Result<()> {
-        if let TransferPayload::Files(Manifest { small_files, .. }) = &self.request.payload {
-            let files_to_send: Vec<&Metadata> = if self.is_small_files_done {
-                Vec::new()
-            } else {
-                small_files
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, f)| (!self.remote_small_files_state.0[i]).then_some(f))
-                    .collect()
-            };
+    async fn open_small_stream(
+        &self,
+    ) -> anyhow::Result<Option<(quinn::SendStream, Vec<(Metadata, PathBuf)>)>> {
+        let TransferPayload::Files(Manifest { small_files, .. }) = &self.request.payload else {
+            return Ok(None);
+        };
 
-            let mut sender = self.connection_manager.open_uni().await?;
-            sender.write_u64(files_to_send.len() as u64).await?;
+        let files_to_send: Vec<&Metadata> = if self.is_small_files_done {
+            Vec::new()
+        } else {
+            small_files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| (!self.remote_small_files_state.0[i]).then_some(f))
+                .collect()
+        };
 
-            let small_files_paths = self.small_files_paths.clone();
-            let targets: Vec<(Metadata, PathBuf)> = files_to_send
-                .into_iter()
-                .map(|f| {
-                    let path = small_files_paths
-                        .get(&f.file_id)
-                        .expect("Small FileId must be there")
-                        .clone();
-                    (f.clone(), path)
-                })
-                .collect();
+        let mut sender = self.connection_manager.open_uni().await?;
+        sender.write_u64(files_to_send.len() as u64).await?;
 
-            let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<SmallFileSendTask>>(
-                crate::SMALL_FILES_CHANNEL_CAPACITY,
-            );
-            crate::disk::spawn_parallel_small_file_readers(targets, self.cancel_token.clone(), tx);
+        let small_files_paths = self.small_files_paths.clone();
+        let targets: Vec<(Metadata, PathBuf)> = files_to_send
+            .into_iter()
+            .map(|f| {
+                let path = small_files_paths
+                    .get(&f.file_id)
+                    .expect("Small FileId must be there")
+                    .clone();
+                (f.clone(), path)
+            })
+            .collect();
 
-            Self::write_small_files_to_stream(&mut sender, rx, observer, self.transfer_id).await?;
-        }
+        Ok(Some((sender, targets)))
+    }
+
+    async fn stream_small_files_on(
+        mut sender: quinn::SendStream,
+        targets: Vec<(Metadata, PathBuf)>,
+        cancel_token: CancellationToken,
+        transfer_id: Uuid,
+        observer: Arc<dyn TransferObserver>,
+    ) -> anyhow::Result<()> {
+        let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<SmallFileSendTask>>(
+            crate::SMALL_FILES_CHANNEL_CAPACITY,
+        );
+        crate::disk::spawn_parallel_small_file_readers(targets, cancel_token, tx);
+
+        Self::write_small_files_to_stream(&mut sender, rx, &observer, transfer_id).await?;
 
         Ok(())
     }
@@ -396,15 +455,17 @@ impl Sender {
     ) -> anyhow::Result<()> {
         while let Some(res) = rx.recv().await {
             let task = res?;
-            sender
-                .write_u64(task.metadata.relative_path.len() as u64)
-                .await?;
-            sender
-                .write_all(task.metadata.relative_path.as_bytes())
-                .await?;
-            sender.write_u64(task.metadata.modified).await?;
-            sender.write_u64(task.metadata.size).await?;
-            sender.write_all(&task.data).await?;
+            let path_bytes = task.metadata.relative_path.as_bytes();
+            let total_size = std::mem::size_of::<u64>() * 3 + path_bytes.len() + task.data.len();
+
+            let mut buf = Vec::<u8>::with_capacity(total_size);
+            buf.extend_from_slice(&(task.metadata.relative_path.len() as u64).to_be_bytes());
+            buf.extend_from_slice(path_bytes);
+            buf.extend_from_slice(&task.metadata.modified.to_be_bytes());
+            buf.extend_from_slice(&task.metadata.size.to_be_bytes());
+            buf.extend_from_slice(&task.data);
+
+            sender.write_all(&buf).await?;
 
             observer.on_chunk_transferred(transfer_id, task.metadata.size);
         }
