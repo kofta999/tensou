@@ -64,7 +64,9 @@ impl TransferObserver for CliReceiveTransfer {
     }
 }
 
-struct CliConsent;
+struct CliConsent {
+    auto_accept: bool,
+}
 
 #[async_trait]
 impl TransferConsentHandler for CliConsent {
@@ -74,6 +76,13 @@ impl TransferConsentHandler for CliConsent {
         sender_info: &SenderInfo,
         job_name: &str,
     ) -> bool {
+        if self.auto_accept {
+            println!(
+                "\nIncoming transfer from {} ({}) — auto-accepting",
+                sender_info.display_name, peer
+            );
+            return true;
+        }
         let job_name = job_name.to_string();
         let sender_info = sender_info.clone();
         tokio::task::spawn_blocking(move || {
@@ -95,6 +104,12 @@ pub async fn run(
     port: u16,
     output_path: Option<PathBuf>,
     mode: Option<TransferMode>,
+    auto_accept: bool,
+    name: Option<String>,
+    chunk_size: usize,
+    streams: u16,
+    receive_window: u32,
+    stream_window: u32,
 ) -> anyhow::Result<()> {
     let cancel_token = CancellationToken::new();
     let cancel_clone = cancel_token.clone();
@@ -121,17 +136,29 @@ pub async fn run(
         config.transfer_mode = m;
     }
 
+    if let Some(name) = name {
+        config.display_name = name;
+    }
+
+    config.transport_config.chunk_size = chunk_size;
+    config.transport_config.max_concurrent_streams = streams;
+    config.transport_config.quic_stream_receive_window = stream_window;
+    config.transport_config.quic_receive_window = receive_window;
+
     let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config)))?;
 
     println!("Listening on port {}", daemon.local_addr()?.port());
     println!("Saving files to: {}", target_path.display());
+    if auto_accept {
+        println!("Auto-accept: on (all incoming transfers will be accepted)");
+    }
     println!("   Waiting for incoming transfers...\n");
 
     let (_reload_tx, reload_rx) = tokio::sync::mpsc::channel::<()>(1);
 
     daemon
         .run(
-            Arc::new(CliConsent),
+            Arc::new(CliConsent { auto_accept }),
             Arc::new(CliReceiveTransfer {
                 multi_progress: MultiProgress::new(),
                 active: Mutex::new(HashMap::new()),

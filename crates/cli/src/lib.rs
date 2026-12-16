@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::{net::IpAddr, path::PathBuf};
-use tensou_core::{SERVER_PORT, protocol::TransferMode};
+use tensou_core::{SERVER_PORT, protocol::TransferMode, transport};
 
 mod recieve;
 mod send;
@@ -17,32 +17,76 @@ struct Cli {
 pub enum Commands {
     /// Send a file or folder over the local network
     Send {
-        /// The absolute or relative path to the file/folder you want to send
+        /// The absolute or relative path to files/folders you want to send
         #[arg(required = true, num_args= 1..)]
         paths: Vec<PathBuf>,
 
-        /// Optional: Custom IP address to send to directly
+        /// Custom IP address to send to directly
         #[arg(long)]
         ip: Option<IpAddr>,
 
-        /// Optional: Custom port to associate with the IP
+        /// Custom port to associate with the IP
         #[arg(short, long, default_value_t = SERVER_PORT, requires = "ip")]
         port: u16,
+
+        /// Override display name for this session
+        #[arg(short, long)]
+        name: Option<String>,
+
+        /// Override chunk size in bytes. Power-user/benchmarking only.
+        #[arg(long, default_value_t = transport().chunk_size)]
+        chunk_size: usize,
+
+        /// Max concurrent QUIC streams. Power-user/benchmarking only.
+        #[arg(long, default_value_t = transport().max_concurrent_streams)]
+        streams: u16,
+
+        /// QUIC connection receive window in bytes.
+        #[arg(long, default_value_t = transport().quic_receive_window)]
+        receive_window: u32,
+
+        /// QUIC per-stream receive window in bytes.
+        #[arg(long, default_value_t = transport().quic_stream_receive_window)]
+        stream_window: u32,
     },
 
     /// Listen for incoming file transfers
     Receive {
-        /// Optional: Force the server to bind to a specific port
+        /// Force the server to bind to a specific port
         #[arg(short, long, default_value_t = SERVER_PORT)]
         port: u16,
 
-        /// Optional: Override the default save location
+        /// Override the default save location
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Optional: Mode to handle file conflicts (unique, overwrite, sync)
+        /// Mode to handle file conflicts (unique, overwrite, sync)
         #[arg(long, value_parser = ["unique", "overwrite", "sync"])]
         mode: Option<String>,
+
+        /// Accept all incoming transfers without prompting
+        #[arg(short = 'y', long)]
+        auto_accept: bool,
+
+        /// Override display name for this session
+        #[arg(short, long)]
+        name: Option<String>,
+
+        /// Override chunk size in bytes. Power-user/benchmarking only.
+        #[arg(long, default_value_t = transport().chunk_size)]
+        chunk_size: usize,
+
+        /// Max concurrent QUIC streams. Power-user/benchmarking only.
+        #[arg(long, default_value_t = transport().max_concurrent_streams)]
+        streams: u16,
+
+        /// QUIC connection receive window in bytes.
+        #[arg(long, default_value_t = transport().quic_receive_window)]
+        receive_window: u32,
+
+        /// QUIC per-stream receive window in bytes.
+        #[arg(long, default_value_t = transport().quic_stream_receive_window)]
+        stream_window: u32,
     },
 }
 
@@ -50,15 +94,57 @@ pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Send { paths, ip, port }) => send::run(paths, ip, port).await,
-        Some(Commands::Receive { port, output, mode }) => {
+        Some(Commands::Send {
+            paths,
+            ip,
+            port,
+            name,
+            chunk_size,
+            streams,
+            receive_window,
+            stream_window,
+        }) => {
+            send::run(
+                paths,
+                ip,
+                port,
+                name,
+                chunk_size,
+                streams,
+                receive_window,
+                stream_window,
+            )
+            .await
+        }
+        Some(Commands::Receive {
+            port,
+            output,
+            mode,
+            auto_accept,
+            name,
+            chunk_size,
+            streams,
+            receive_window,
+            stream_window,
+        }) => {
             let transfer_mode = mode.map(|s| match s.as_str() {
                 "unique" => TransferMode::Unique,
                 "overwrite" => TransferMode::Overwrite,
                 "sync" => TransferMode::Sync,
                 _ => unreachable!(),
             });
-            recieve::run(port, output, transfer_mode).await
+            recieve::run(
+                port,
+                output,
+                transfer_mode,
+                auto_accept,
+                name,
+                chunk_size,
+                streams,
+                receive_window,
+                stream_window,
+            )
+            .await
         }
         None => {
             #[cfg(feature = "gui")]

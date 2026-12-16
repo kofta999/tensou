@@ -40,16 +40,35 @@ impl TransferObserver for CliSendTransfer {
     }
 }
 
-pub async fn run(paths: Vec<PathBuf>, ip: Option<IpAddr>, port: u16) -> anyhow::Result<()> {
+pub async fn run(
+    paths: Vec<PathBuf>,
+    ip: Option<IpAddr>,
+    port: u16,
+    name: Option<String>,
+    chunk_size: usize,
+    streams: u16,
+    receive_window: u32,
+    stream_window: u32,
+) -> anyhow::Result<()> {
     for path in &paths {
         if !path.exists() {
             anyhow::bail!("Path '{}' does not exist.", path.display());
         }
     }
 
-    let config = Config::load_or_create();
+    let mut config = Config::load_or_create();
+    let mut sender_display_name = config.display_name.clone();
+
+    config.transport_config.chunk_size = chunk_size;
+    config.transport_config.max_concurrent_streams = streams;
+    config.transport_config.quic_receive_window = receive_window;
+    config.transport_config.quic_stream_receive_window = stream_window;
+
+    if let Some(name) = &name {
+        sender_display_name = name.clone();
+    }
     let sender_info = tensou_core::protocol::SenderInfo {
-        display_name: config.display_name.clone(),
+        display_name: sender_display_name,
         device_uuid: config.device_uuid.clone(),
         os_type: config.os_type.clone(),
     };
