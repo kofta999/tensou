@@ -4,8 +4,8 @@ use std::{net::IpAddr, path::PathBuf};
 use tensou_core::{SERVER_PORT, protocol::TransferMode, transport};
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 
-use crate::{recieve::ReceiveOptions, send::SendOptions};
-mod recieve;
+use crate::{receive::ReceiveOptions, send::SendOptions};
+mod receive;
 mod send;
 
 /// Tensou - fast, local file transfers.
@@ -197,7 +197,7 @@ pub async fn run() -> anyhow::Result<()> {
                 "sync" => TransferMode::Sync,
                 _ => unreachable!(),
             });
-            recieve::run(ReceiveOptions {
+            receive::run(ReceiveOptions {
                 port,
                 output_path: output,
                 mode: transfer_mode,
