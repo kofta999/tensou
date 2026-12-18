@@ -23,19 +23,15 @@ struct Cli {
 pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    match &cli.command {
+    let _log_guard = match &cli.command {
         Some(Commands::Send {
             verbose, log_file, ..
         })
         | Some(Commands::Receive {
             verbose, log_file, ..
-        }) => {
-            init_tracing(*verbose, log_file.as_deref())?;
-        }
-        None => {
-            init_tracing(0, None)?;
-        }
-    }
+        }) => init_tracing(*verbose, log_file.as_deref())?,
+        None => init_tracing(0, None)?,
+    };
 
     match cli.command {
         Some(Commands::Send {
@@ -105,7 +101,10 @@ pub async fn run() -> anyhow::Result<()> {
     }
 }
 
-fn init_tracing(verbose: u8, log_file: Option<&std::path::Path>) -> anyhow::Result<()> {
+fn init_tracing(
+    verbose: u8,
+    log_file: Option<&std::path::Path>,
+) -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard> {
     let stderr_level = match verbose {
         0 => tracing::Level::WARN,
         1 => tracing::Level::INFO,
@@ -131,7 +130,7 @@ fn init_tracing(verbose: u8, log_file: Option<&std::path::Path>) -> anyhow::Resu
             .unwrap_or(std::ffi::OsStr::new("tensou.log")),
     );
 
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(anstream::stderr)
@@ -157,5 +156,5 @@ fn init_tracing(verbose: u8, log_file: Option<&std::path::Path>) -> anyhow::Resu
     // log file / stderr stream.
     let _ = tracing_log::LogTracer::init();
 
-    Ok(())
+    Ok(guard)
 }

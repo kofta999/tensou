@@ -34,6 +34,6 @@ pub fn cli_styles() -> Styles {
         )
 }
 
-pub fn style_text(style: Style, text: &str) -> String {
+pub fn style_text(style: Style, text: impl std::fmt::Display) -> String {
     format!("{}{}{}", style, text, style.render_reset())
 }

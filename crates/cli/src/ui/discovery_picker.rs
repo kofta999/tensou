@@ -1,16 +1,13 @@
 use crate::ui::style::{CYAN, GREEN, RED, YELLOW, style_text};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::net::SocketAddr;
-use tensou_core::{
-    config::Config,
-    discovery::{self, DiscoveryEvent},
-};
+use tensou_core::discovery::{self, DiscoveryEvent};
 use tokio::{
     io::{AsyncBufReadExt, BufReader as TokioBufReader},
     sync::mpsc,
 };
 
-pub async fn run(config: &Config) -> SocketAddr {
+pub async fn run(device_uuid: &str) -> SocketAddr {
     let spinner = ProgressBar::new_spinner();
     spinner.set_style(
         ProgressStyle::default_spinner()
@@ -21,10 +18,10 @@ pub async fn run(config: &Config) -> SocketAddr {
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
 
     let (tx, mut rx) = mpsc::channel::<DiscoveryEvent>(10);
-    let config_clone = config.clone();
+    let device_uuid = device_uuid.to_string();
 
     tokio::spawn(async move {
-        let _ = discovery::scan_for_receivers(tx, &config_clone.device_uuid).await;
+        let _ = discovery::scan_for_receivers(tx, &device_uuid).await;
     });
 
     let mut devices: Vec<(String, SocketAddr)> = Vec::new();
@@ -44,9 +41,9 @@ pub async fn run(config: &Config) -> SocketAddr {
                     }
                     devices.push((device.display_name.clone(), device.addr));
                     anstream::eprint!("  ");
-                    anstream::eprint!("{}", style_text(GREEN, format!("[{}]", devices.len()).as_str()));
+                    anstream::eprint!("{}", style_text(GREEN, format!("[{}]", devices.len())));
                     anstream::eprint!(" ");
-                    anstream::eprint!("{}", style_text(CYAN, device.display_name.as_str()));
+                    anstream::eprint!("{}", style_text(CYAN, &device.display_name));
                     anstream::eprintln!(" ({})", device.addr);
                 }
             }
@@ -78,7 +75,6 @@ pub async fn run(config: &Config) -> SocketAddr {
                                     "Please enter a number between 1 and {}.",
                                     devices.len()
                                 )
-                                .as_str(),
                             )
                         );
                     }

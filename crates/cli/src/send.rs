@@ -1,3 +1,4 @@
+use crate::args::apply_transport_overrides;
 use crate::ui::{
     discovery_picker, greet,
     progress::{self, create_transfer_pb},
@@ -28,10 +29,21 @@ pub struct SendOptions {
     pub stream_window: u32,
 }
 
+impl SendOptions {
+    fn apply_transport(&self, config: &mut Config) {
+        apply_transport_overrides(
+            config,
+            self.chunk_size,
+            self.streams,
+            self.receive_window,
+            self.stream_window,
+        );
+    }
+}
+
 struct CliSendTransfer {
     pb: ProgressBar,
     job_name: String,
-    bytes_done: Arc<AtomicU64>,
     files_done: Arc<AtomicU64>,
     files_total: u64,
 }
@@ -39,7 +51,6 @@ struct CliSendTransfer {
 impl TransferObserver for CliSendTransfer {
     fn on_chunk_transferred(&self, _: Uuid, bytes: u64) {
         self.pb.inc(bytes);
-        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn on_file_complete(&self, _: Uuid, _file_name: &str) {
@@ -77,10 +88,7 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
     let mut config = Config::load_or_create();
     let mut sender_display_name = config.display_name.clone();
 
-    config.transport_config.chunk_size = options.chunk_size;
-    config.transport_config.max_concurrent_streams = options.streams;
-    config.transport_config.quic_receive_window = options.receive_window;
-    config.transport_config.quic_stream_receive_window = options.stream_window;
+    options.apply_transport(&mut config);
 
     if let Some(name) = &options.name {
         sender_display_name = name.clone();
@@ -107,7 +115,7 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
 
     let selected_addr = match options.ip {
         Some(ip) => SocketAddr::new(ip, options.port),
-        None => discovery_picker::run(&config).await,
+        None => discovery_picker::run(&config.device_uuid).await,
     };
 
     greet::sender::connecting(&selected_addr);
@@ -149,7 +157,6 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
                 Arc::new(CliSendTransfer {
                     pb,
                     job_name: display_name.clone(),
-                    bytes_done: Arc::new(AtomicU64::new(bytes_done)),
                     files_done: Arc::new(AtomicU64::new(0)),
                     files_total,
                 }),

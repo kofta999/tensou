@@ -4,7 +4,7 @@ pub mod receiver {
     pub fn setup(auto_accept: bool, target_path: &str, port: u16) {
         anstream::println!("{}", style_text(GREEN, "Listening on port:"));
         anstream::print!(" ");
-        anstream::println!("{}", style_text(CYAN, &port.to_string()));
+        anstream::println!("{}", style_text(CYAN, port));
         anstream::println!("{}", style_text(GREEN, "Saving files to:"));
         anstream::print!(" ");
         anstream::println!("{}", style_text(CYAN, target_path));
@@ -37,6 +37,6 @@ pub mod sender {
     pub fn connecting(addr: &SocketAddr) {
         anstream::println!("{}", style_text(GREEN, "Connecting to:"));
         anstream::print!(" ");
-        anstream::println!("{}", style_text(CYAN, addr.to_string().as_str()));
+        anstream::println!("{}", style_text(CYAN, addr));
     }
 }

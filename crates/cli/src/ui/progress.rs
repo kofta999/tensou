@@ -1,11 +1,5 @@
 use indicatif::{ProgressBar, ProgressStyle};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
-};
+use std::time::Instant;
 
 use crate::ui::style::{CYAN, GREEN, style_text};
 
@@ -34,8 +28,8 @@ pub fn display_sender_summary(files_total: u64, total_bytes: u64, start: Instant
     anstream::println!(
         "\n{} {} files / {} in {:.1}s ({:.1} MiB/s)",
         style_text(GREEN, "✓ Transfer complete:"),
-        style_text(CYAN, files_total.to_string().as_str()),
-        style_text(CYAN, to_formatted_size(total_bytes).as_str()),
+        style_text(CYAN, files_total),
+        style_text(CYAN, to_formatted_size(total_bytes)),
         elapsed.as_secs_f64(),
         avg_speed / 1024.0 / 1024.0
     );
@@ -61,14 +55,12 @@ fn to_formatted_size(bytes: u64) -> String {
     format!("{:.2} {}", size, UNITS[unit_idx])
 }
 
-pub fn display_receiver_summary(start: Instant, files_completed: Arc<AtomicU64>) {
+pub fn display_receiver_summary(files_count: u64, start: Instant) {
     let elapsed = start.elapsed();
-    let files_count = files_completed.load(Ordering::Relaxed);
-
     anstream::println!(
         "\n{} {} file(s) received in {:.1}s",
         style_text(GREEN, "✓ Receiver session ended:"),
-        style_text(CYAN, files_count.to_string().as_str()),
+        style_text(CYAN, files_count),
         elapsed.as_secs_f64()
     );
 

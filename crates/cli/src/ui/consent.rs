@@ -20,7 +20,7 @@ pub async fn display(
         anstream::println!();
         anstream::print!("{}", style_text(GREEN, "Incoming transfer from"));
         anstream::print!(" ");
-        anstream::print!("{}", style_text(CYAN, sender_info.display_name.as_str()));
+        anstream::print!("{}", style_text(CYAN, &sender_info.display_name));
         anstream::print!(" ({})", peer);
         anstream::print!(" ");
         anstream::println!("{}", style_text(YELLOW, "auto-accepting"));
@@ -35,13 +35,13 @@ pub async fn display(
         anstream::println!();
         anstream::print!("{}", style_text(GREEN, "Incoming transfer from"));
         anstream::print!(" ");
-        anstream::print!("{}", style_text(CYAN, sender_info.display_name.as_str()));
+        anstream::print!("{}", style_text(CYAN, &sender_info.display_name));
         anstream::println!(" ({})", peer_str);
         anstream::stdout().flush()?;
         let prompt = format!(
             "{} {}?",
             style_text(GREEN, "Accept"),
-            style_text(CYAN, &format!("'{}'", job_name))
+            style_text(CYAN, format!("'{}'", job_name))
         );
         inquire::Confirm::new(&prompt).with_default(false).prompt()
     })

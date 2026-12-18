@@ -1,3 +1,4 @@
+use crate::args::apply_transport_overrides;
 use crate::ui::{
     consent, greet,
     progress::{self, create_transfer_pb},
@@ -56,6 +57,18 @@ struct CliReceiveTransfer {
     active: Mutex<HashMap<Uuid, ActiveReceive>>,
     files_completed: Arc<AtomicU64>,
     start: Instant,
+}
+
+impl ReceiveOptions {
+    fn apply_transport(&self, config: &mut Config) {
+        apply_transport_overrides(
+            config,
+            self.chunk_size,
+            self.streams,
+            self.receive_window,
+            self.stream_window,
+        );
+    }
 }
 
 impl CliReceiveTransfer {
@@ -127,7 +140,7 @@ impl TransferObserver for CliReceiveTransfer {
     fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
         if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
             entry.pb.finish_and_clear();
-            anstream::println!("{}", style_text(RED, &format!("Failed: {}", error)));
+            anstream::println!("{}", style_text(RED, format!("Failed: {}", error)));
         }
     }
 }
@@ -161,7 +174,7 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
 
     let mut config = Config::load_or_create();
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), options.port);
-    let target_path = config.target_dir.clone();
+    options.apply_transport(&mut config);
 
     if let Some(path) = options.output_path {
         std::fs::create_dir_all(&path)?;
@@ -176,11 +189,7 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         config.display_name = name;
     }
 
-    config.transport_config.chunk_size = options.chunk_size;
-    config.transport_config.max_concurrent_streams = options.streams;
-    config.transport_config.quic_stream_receive_window = options.stream_window;
-    config.transport_config.quic_receive_window = options.receive_window;
-
+    let target_path = config.target_dir.clone();
     let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config)))?;
 
     let observer = CliReceiveTransfer::new();
@@ -214,6 +223,7 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         )
         .await;
 
-    progress::display_receiver_summary(start, files_completed);
+    let files_count = files_completed.load(Ordering::Relaxed);
+    progress::display_receiver_summary(files_count, start);
     Ok(())
 }
