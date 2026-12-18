@@ -162,6 +162,17 @@ impl Sender {
         large_bytes + small_bytes
     }
 
+    pub fn get_file_count(&self) -> u64 {
+        let large_count = self.sessions.len() as u64;
+        let small_count =
+            if let TransferPayload::Files(Manifest { small_files, .. }) = &self.request.payload {
+                small_files.len() as u64
+            } else {
+                0
+            };
+        large_count + small_count
+    }
+
     pub fn get_bytes_done(&self) -> u64 {
         self.get_total_bytes()
             .saturating_sub(self.get_remaining_bytes())
@@ -459,6 +470,8 @@ impl Sender {
     ) -> anyhow::Result<()> {
         while let Some(res) = rx.recv().await {
             let task = res?;
+            let file_name = task.metadata.relative_path.as_str();
+
             let path_bytes = task.metadata.relative_path.as_bytes();
             let total_size = std::mem::size_of::<u64>() * 3 + path_bytes.len() + task.data.len();
 
@@ -471,6 +484,7 @@ impl Sender {
 
             sender.write_all(&buf).await?;
 
+            observer.on_file_complete(transfer_id, file_name);
             observer.on_chunk_transferred(transfer_id, task.metadata.size);
         }
         sender.finish()?;

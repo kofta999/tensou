@@ -218,6 +218,7 @@ impl ReceiverDaemon {
                                     receiver.total_full_size,
                                     receiver.total_full_size.saturating_sub(receiver.total_size),
                                     &receiver.job_name,
+                                    receiver.total_files,
                                     user_cancel_token.clone(),
                                 );
 
@@ -402,6 +403,7 @@ impl PendingTransfer {
         match self.request.payload {
             TransferPayload::Files(manifest) => {
                 let job_name = manifest.job_name.clone();
+                let total_files = (manifest.small_files.len() + manifest.large_files.len()) as u64;
                 let small_sizes: Vec<u64> = manifest.small_files.iter().map(|f| f.size).collect();
                 let small_full_size: u64 = small_sizes.iter().sum();
 
@@ -474,6 +476,7 @@ impl PendingTransfer {
                     transfer_id,
                     sessions: Arc::new(sessions),
                     staging: staging.clone(),
+                    total_files,
                 }))
             }
             TransferPayload::Text(content) => {
@@ -506,6 +509,7 @@ pub struct Receiver {
     pub(super) transfer_id: Uuid,
     pub(super) sessions: Arc<HashMap<FileId, Arc<ReceiveSession>>>,
     pub(super) staging: Arc<TransferStaging>,
+    pub(super) total_files: u64,
 }
 
 impl Receiver {
