@@ -21,6 +21,18 @@ use tensou_core::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub struct ReceiveOptions {
+    pub port: u16,
+    pub output_path: Option<PathBuf>,
+    pub mode: Option<TransferMode>,
+    pub auto_accept: bool,
+    pub name: Option<String>,
+    pub chunk_size: usize,
+    pub streams: u16,
+    pub receive_window: u32,
+    pub stream_window: u32,
+}
+
 fn style_text(style: Style, text: impl std::fmt::Display) -> String {
     format!("{}{}{}", style, text, style.render_reset())
 }
@@ -182,17 +194,7 @@ impl TransferConsentHandler for CliConsent {
     }
 }
 
-pub async fn run(
-    port: u16,
-    output_path: Option<PathBuf>,
-    mode: Option<TransferMode>,
-    auto_accept: bool,
-    name: Option<String>,
-    chunk_size: usize,
-    streams: u16,
-    receive_window: u32,
-    stream_window: u32,
-) -> anyhow::Result<()> {
+pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
     let cancel_token = CancellationToken::new();
     let cancel_clone = cancel_token.clone();
 
@@ -204,26 +206,26 @@ pub async fn run(
     });
 
     let mut config = Config::load_or_create();
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), port);
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), options.port);
     let target_path = config.target_dir.clone();
 
-    if let Some(path) = output_path {
+    if let Some(path) = options.output_path {
         std::fs::create_dir_all(&path)?;
         config.target_dir = path.canonicalize()?;
     }
 
-    if let Some(m) = mode {
+    if let Some(m) = options.mode {
         config.transfer_mode = m;
     }
 
-    if let Some(name) = name {
+    if let Some(name) = options.name {
         config.display_name = name;
     }
 
-    config.transport_config.chunk_size = chunk_size;
-    config.transport_config.max_concurrent_streams = streams;
-    config.transport_config.quic_stream_receive_window = stream_window;
-    config.transport_config.quic_receive_window = receive_window;
+    config.transport_config.chunk_size = options.chunk_size;
+    config.transport_config.max_concurrent_streams = options.streams;
+    config.transport_config.quic_stream_receive_window = options.stream_window;
+    config.transport_config.quic_receive_window = options.receive_window;
 
     let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config)))?;
 
@@ -247,7 +249,7 @@ pub async fn run(
         "{}",
         style_text(cyan, target_path.display().to_string().as_str())
     );
-    if auto_accept {
+    if options.auto_accept {
         anstream::println!("{}", style_text(yellow, "Auto-accept:"));
         anstream::print!(" ");
         anstream::println!(
@@ -263,9 +265,9 @@ pub async fn run(
 
     tracing::info!(
         target: "tensou::cli",
-        port = port,
+        port = options.port,
         target_dir = ?target_path,
-        auto_accept,
+        auto_accept = options.auto_accept,
         "Receiver started"
     );
 
@@ -273,7 +275,9 @@ pub async fn run(
 
     daemon
         .run(
-            Arc::new(CliConsent { auto_accept }),
+            Arc::new(CliConsent {
+                auto_accept: options.auto_accept,
+            }),
             Arc::new(observer),
             cancel_token,
             reload_rx,

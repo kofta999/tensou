@@ -3,6 +3,8 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::{net::IpAddr, path::PathBuf};
 use tensou_core::{SERVER_PORT, protocol::TransferMode, transport};
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
+
+use crate::{recieve::ReceiveOptions, send::SendOptions};
 mod recieve;
 mod send;
 
@@ -165,7 +167,7 @@ pub async fn run() -> anyhow::Result<()> {
             stream_window,
             ..
         }) => {
-            send::run(
+            send::run(SendOptions {
                 paths,
                 ip,
                 port,
@@ -174,7 +176,7 @@ pub async fn run() -> anyhow::Result<()> {
                 streams,
                 receive_window,
                 stream_window,
-            )
+            })
             .await
         }
         Some(Commands::Receive {
@@ -195,17 +197,17 @@ pub async fn run() -> anyhow::Result<()> {
                 "sync" => TransferMode::Sync,
                 _ => unreachable!(),
             });
-            recieve::run(
+            recieve::run(ReceiveOptions {
                 port,
-                output,
-                transfer_mode,
+                output_path: output,
+                mode: transfer_mode,
                 auto_accept,
                 name,
                 chunk_size,
                 streams,
                 receive_window,
                 stream_window,
-            )
+            })
             .await
         }
         None => {

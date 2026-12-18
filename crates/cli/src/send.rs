@@ -23,6 +23,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub struct SendOptions {
+    pub paths: Vec<PathBuf>,
+    pub ip: Option<IpAddr>,
+    pub port: u16,
+    pub name: Option<String>,
+    pub chunk_size: usize,
+    pub streams: u16,
+    pub receive_window: u32,
+    pub stream_window: u32,
+}
+
 fn style_text(style: Style, text: &str) -> String {
     format!("{}{}{}", style, text, style.render_reset())
 }
@@ -66,17 +77,8 @@ impl TransferObserver for CliSendTransfer {
     }
 }
 
-pub async fn run(
-    paths: Vec<PathBuf>,
-    ip: Option<IpAddr>,
-    port: u16,
-    name: Option<String>,
-    chunk_size: usize,
-    streams: u16,
-    receive_window: u32,
-    stream_window: u32,
-) -> anyhow::Result<()> {
-    for path in &paths {
+pub async fn run(options: SendOptions) -> anyhow::Result<()> {
+    for path in &options.paths {
         if !path.exists() {
             anyhow::bail!("Path '{}' does not exist.", path.display());
         }
@@ -85,12 +87,12 @@ pub async fn run(
     let mut config = Config::load_or_create();
     let mut sender_display_name = config.display_name.clone();
 
-    config.transport_config.chunk_size = chunk_size;
-    config.transport_config.max_concurrent_streams = streams;
-    config.transport_config.quic_receive_window = receive_window;
-    config.transport_config.quic_stream_receive_window = stream_window;
+    config.transport_config.chunk_size = options.chunk_size;
+    config.transport_config.max_concurrent_streams = options.streams;
+    config.transport_config.quic_receive_window = options.receive_window;
+    config.transport_config.quic_stream_receive_window = options.stream_window;
 
-    if let Some(name) = &name {
+    if let Some(name) = &options.name {
         sender_display_name = name.clone();
     }
     let sender_info = tensou_core::protocol::SenderInfo {
@@ -99,7 +101,7 @@ pub async fn run(
         os_type: config.os_type.clone(),
     };
 
-    let display_name = util::generate_job_name(&paths);
+    let display_name = util::generate_job_name(&options.paths);
 
     let start = Instant::now();
 
@@ -114,14 +116,14 @@ pub async fn run(
     tracing::info!(target: "tensou::cli", "Preparing to send: {}", display_name);
     tracing::debug!(
         target: "tensou::cli",
-        paths = ?paths,
-        port = port,
+        paths = ?options.paths,
+        port = options.port,
         name = sender_display_name.as_str(),
         "Send session starting"
     );
 
-    let selected_addr = match ip {
-        Some(ip) => SocketAddr::new(ip, port),
+    let selected_addr = match options.ip {
+        Some(ip) => SocketAddr::new(ip, options.port),
         None => {
             let spinner = ProgressBar::new_spinner();
             spinner.set_style(
@@ -232,7 +234,7 @@ pub async fn run(
 
     let mut client = Sender::connect(
         selected_addr,
-        SendType::Files(&paths),
+        SendType::Files(&options.paths),
         sender_info,
         cancel_token,
         Uuid::new_v4(),
