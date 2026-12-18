@@ -5652,7 +5652,7 @@ dependencies = [
 
 [[package]]
 name = "tensou"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rustls",
@@ -5665,7 +5665,7 @@ dependencies = [
 
 [[package]]
 name = "tensou-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anstream 0.6.21",
  "anstyle",
@@ -5688,7 +5688,7 @@ dependencies = [
 
 [[package]]
 name = "tensou-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5718,7 +5718,7 @@ dependencies = [
 
 [[package]]
 name = "tensou-gui"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
