@@ -180,6 +180,7 @@ impl TransferObserver for GuiTransferObserver {
         total_bytes: u64,
         bytes_done: u64,
         job_name: &str,
+        _total_files: u64,
         cancel_token: CancellationToken,
     ) {
         let _ = self.tx.send(GuiEvent::TransferStarted {

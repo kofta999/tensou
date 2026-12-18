@@ -61,8 +61,10 @@ pub fn write_small_files_to_disk(
     let mut created_dirs = HashSet::new();
 
     while let Ok(payload) = rx.recv() {
+        let file_name = payload.relative_path.as_str();
         let data_len = payload.data.len() as u64;
         write_one_small_file(&payload, &staging, &mut created_dirs)?;
+        observer.on_file_complete(transfer_id, file_name);
         observer.on_chunk_transferred(transfer_id, data_len);
     }
 
@@ -245,6 +247,9 @@ impl ReceiveSessionInner {
                 final_path
             );
         }
+
+        let file_name = self.metadata.relative_path.as_str();
+        self.observer.on_file_complete(self.transfer_id, file_name);
 
         Ok(())
     }

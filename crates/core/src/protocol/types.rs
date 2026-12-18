@@ -263,12 +263,14 @@ pub trait TransferObserver: Send + Sync {
         _total_bytes: u64,
         _bytes_done: u64,
         _job_name: &str,
+        _total_files: u64,
         _cancel_token: CancellationToken,
     ) {
     }
     fn on_chunk_transferred(&self, _transfer_id: Uuid, _bytes: u64) {}
     fn on_transfer_complete(&self, _transfer_id: Uuid) {}
     fn on_transfer_failed(&self, _transfer_id: Uuid, _error: &TransferError) {}
+    fn on_file_complete(&self, _transfer_id: Uuid, _file_name: &str) {}
     /// Called when a text/clipboard sharing event is received and accepted.
     fn on_text_received(&self, _peer: SocketAddr, _job_name: String, _content: String) {}
     fn on_reconnecting(&self, _transfer_uuid: Uuid, _attempt: u32) {}
