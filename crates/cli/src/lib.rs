@@ -1,141 +1,23 @@
-use clap::{Parser, Subcommand, builder::Styles};
-use indicatif::{ProgressBar, ProgressStyle};
-use std::{net::IpAddr, path::PathBuf};
-use tensou_core::{SERVER_PORT, protocol::TransferMode, transport};
+use clap::Parser;
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 
-use crate::{receive::ReceiveOptions, send::SendOptions};
+use crate::{
+    args::{Commands, TransferArgs},
+    receive::ReceiveOptions,
+    send::SendOptions,
+};
+mod args;
 mod receive;
 mod send;
+mod ui;
 
 /// Tensou - fast, local file transfers.
 #[derive(Parser)]
 #[command(name = "Tensou")]
-#[command(styles = cli_styles())]
+#[command(styles = ui::style::cli_styles())]
 struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
-}
-
-fn cli_styles() -> Styles {
-    Styles::styled()
-        .header(
-            anstyle::Style::new()
-                .bold()
-                .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Cyan))),
-        )
-        .literal(
-            anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Green))),
-        )
-        .placeholder(
-            anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Yellow))),
-        )
-        .error(
-            anstyle::Style::new()
-                .bold()
-                .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Red))),
-        )
-        .valid(
-            anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Green))),
-        )
-        .invalid(
-            anstyle::Style::new()
-                .bold()
-                .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Red))),
-        )
-}
-
-#[derive(Subcommand, Debug)]
-pub enum Commands {
-    /// Send a file or folder over the local network
-    Send {
-        /// The absolute or relative path to files/folders you want to send
-        #[arg(required = true, num_args= 1..)]
-        paths: Vec<PathBuf>,
-
-        /// Custom IP address to send to directly
-        #[arg(long)]
-        ip: Option<IpAddr>,
-
-        /// Custom port to associate with the IP
-        #[arg(short, long, default_value_t = SERVER_PORT, requires = "ip")]
-        port: u16,
-
-        /// Override display name for this session
-        #[arg(short, long)]
-        name: Option<String>,
-
-        /// Override chunk size in bytes. Power-user/benchmarking only.
-        #[arg(long, default_value_t = transport().chunk_size)]
-        chunk_size: usize,
-
-        /// Max concurrent QUIC streams. Power-user/benchmarking only.
-        #[arg(long, default_value_t = transport().max_concurrent_streams)]
-        streams: u16,
-
-        /// QUIC connection receive window in bytes.
-        #[arg(long, default_value_t = transport().quic_receive_window)]
-        receive_window: u32,
-
-        /// QUIC per-stream receive window in bytes.
-        #[arg(long, default_value_t = transport().quic_stream_receive_window)]
-        stream_window: u32,
-
-        /// Increase logging verbosity (repeat for more: -v, -vv, -vvv)
-        #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
-        verbose: u8,
-
-        /// Write logs to a file instead of the default state-dir log
-        #[arg(long)]
-        log_file: Option<PathBuf>,
-    },
-
-    /// Listen for incoming file transfers
-    Receive {
-        /// Force the server to bind to a specific port
-        #[arg(short, long, default_value_t = SERVER_PORT)]
-        port: u16,
-
-        /// Override the default save location
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-
-        /// Mode to handle file conflicts (unique, overwrite, sync)
-        #[arg(long, value_parser = ["unique", "overwrite", "sync"])]
-        mode: Option<String>,
-
-        /// Accept all incoming transfers without prompting
-        #[arg(short = 'y', long)]
-        auto_accept: bool,
-
-        /// Override display name for this session
-        #[arg(short, long)]
-        name: Option<String>,
-
-        /// Override chunk size in bytes. Power-user/benchmarking only.
-        #[arg(long, default_value_t = transport().chunk_size)]
-        chunk_size: usize,
-
-        /// Max concurrent QUIC streams. Power-user/benchmarking only.
-        #[arg(long, default_value_t = transport().max_concurrent_streams)]
-        streams: u16,
-
-        /// QUIC connection receive window in bytes.
-        #[arg(long, default_value_t = transport().quic_receive_window)]
-        receive_window: u32,
-
-        /// QUIC per-stream receive window in bytes.
-        #[arg(long, default_value_t = transport().quic_stream_receive_window)]
-        stream_window: u32,
-
-        /// Increase logging verbosity (repeat for more: -v, -vv, -vvv)
-        #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
-        verbose: u8,
-
-        /// Write logs to a file instead of the default state-dir log
-        #[arg(long)]
-        log_file: Option<PathBuf>,
-    },
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -160,11 +42,14 @@ pub async fn run() -> anyhow::Result<()> {
             paths,
             ip,
             port,
-            name,
-            chunk_size,
-            streams,
-            receive_window,
-            stream_window,
+            transfer_args:
+                TransferArgs {
+                    name,
+                    chunk_size,
+                    stream_window,
+                    streams,
+                    receive_window,
+                },
             ..
         }) => {
             send::run(SendOptions {
@@ -184,23 +69,20 @@ pub async fn run() -> anyhow::Result<()> {
             output,
             mode,
             auto_accept,
-            name,
-            chunk_size,
-            streams,
-            receive_window,
-            stream_window,
+            transfer_args:
+                TransferArgs {
+                    name,
+                    chunk_size,
+                    stream_window,
+                    streams,
+                    receive_window,
+                },
             ..
         }) => {
-            let transfer_mode = mode.map(|s| match s.as_str() {
-                "unique" => TransferMode::Unique,
-                "overwrite" => TransferMode::Overwrite,
-                "sync" => TransferMode::Sync,
-                _ => unreachable!(),
-            });
             receive::run(ReceiveOptions {
                 port,
                 output_path: output,
-                mode: transfer_mode,
+                mode: mode.map(Into::into),
                 auto_accept,
                 name,
                 chunk_size,
@@ -276,19 +158,4 @@ fn init_tracing(verbose: u8, log_file: Option<&std::path::Path>) -> anyhow::Resu
     let _ = tracing_log::LogTracer::init();
 
     Ok(())
-}
-
-fn create_transfer_pb(total_bytes: u64) -> ProgressBar {
-    let pb = ProgressBar::new(total_bytes);
-
-    let style = ProgressStyle::default_bar()
-        .template(
-            "{spinner:.green} {msg:.bold} [{bar:40.cyan/blue}] {binary_bytes} / {binary_total_bytes} ({percent}%) {binary_bytes_per_sec} | {eta}"
-        )
-        .unwrap()
-        .progress_chars("━╾─");
-
-    pb.set_style(style);
-
-    pb
 }
