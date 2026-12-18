@@ -104,9 +104,8 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
     let start = Instant::now();
 
     greet::sender::prepare_connect(&display_name);
-    tracing::info!(target: "tensou::cli", "Preparing to send: {}", display_name);
+    tracing::info!("Preparing to send: {}", display_name);
     tracing::debug!(
-        target: "tensou::cli",
         paths = ?options.paths,
         port = options.port,
         name = sender_display_name.as_str(),
@@ -119,7 +118,7 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
     };
 
     greet::sender::connecting(&selected_addr);
-    tracing::info!(target: "tensou::cli", "Connecting to {}", selected_addr);
+    tracing::info!("Connecting to {}", selected_addr);
 
     let cancel_token = CancellationToken::new();
     let cancel_clone = cancel_token.clone();

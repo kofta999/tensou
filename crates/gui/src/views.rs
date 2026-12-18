@@ -22,7 +22,7 @@ pub fn run_gui(
         .backend_name("winit".into())
         .renderer_name("software".into());
     if let Err(err) = selector.select() {
-        log::error!("Failed to select backend: {:?}", err);
+        tracing::error!("Failed to select backend: {:?}", err);
     }
 
     let main_window = MainWindow::new()?;

@@ -203,7 +203,6 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
     );
 
     tracing::info!(
-        target: "tensou::cli",
         port = options.port,
         target_dir = ?target_path,
         auto_accept = options.auto_accept,

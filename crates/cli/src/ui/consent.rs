@@ -12,7 +12,6 @@ pub async fn display(
 ) -> bool {
     if auto_accept {
         tracing::info!(
-            target: "tensou::cli",
             "Auto-accepting transfer from {} ({})",
             sender_info.display_name,
             peer

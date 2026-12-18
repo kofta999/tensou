@@ -235,14 +235,14 @@ impl ReceiveSessionInner {
                 .create_file_destination_dir(&self.metadata.relative_path)?;
 
             let part_path = self.staging.part_path(&self.metadata.relative_path);
-            log::debug!(
+            tracing::debug!(
                 "Renaming completed file from {:?} to {:?}",
                 part_path,
                 final_path
             );
             std::fs::rename(part_path, &final_path)?;
         } else {
-            log::debug!(
+            tracing::debug!(
                 "File {:?} is small, already written to final path",
                 final_path
             );

@@ -35,7 +35,6 @@ pub fn display_sender_summary(files_total: u64, total_bytes: u64, start: Instant
     );
 
     tracing::info!(
-        target: "tensou::cli",
         files = files_total,
         bytes = total_bytes,
         duration_secs = elapsed.as_secs_f64(),
@@ -65,7 +64,6 @@ pub fn display_receiver_summary(files_count: u64, start: Instant) {
     );
 
     tracing::info!(
-        target: "tensou::cli",
         files = files_count,
         duration_secs = elapsed.as_secs_f64(),
         "Receiver session ended"

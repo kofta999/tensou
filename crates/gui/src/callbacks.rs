@@ -53,7 +53,7 @@ pub fn setup(
                     send_file_background(event_tx.clone(), target_addr, sender_info, path, None);
                 }
             } else {
-                log::warn!("Invalid target IP address");
+                tracing::warn!("Invalid target IP address");
             }
         }
     });
@@ -72,7 +72,7 @@ pub fn setup(
                     send_file_background(event_tx.clone(), target_addr, sender_info, path, None);
                 }
             } else {
-                log::warn!("Invalid target IP address");
+                tracing::warn!("Invalid target IP address");
             }
         }
     });
@@ -188,7 +188,7 @@ pub fn setup(
     main_window.global::<Logic>().on_cancel_transfer({
         let local_transfers = local_transfers.clone();
         move |transfer_id| {
-            log::info!("Cancel clicked for transfer: {}", transfer_id);
+            tracing::info!("Cancel clicked for transfer: {}", transfer_id);
             let transfers = local_transfers.lock().unwrap();
             if let Some(transfer) = transfers.iter().find(|t| transfer_id == t.id) {
                 let is_paused = transfer.status == TransferStatus::Paused;
@@ -206,7 +206,7 @@ pub fn setup(
                         Uuid::parse_str(&transfer_id).expect("Must be a valid UUID");
                     let paths = transfer.original_paths.clone();
                     tokio::spawn(async move {
-                        log::info!("Connecting to receiver to send cancel signal...");
+                        tracing::info!("Connecting to receiver to send cancel signal...");
                         if let Ok(Some(client)) = net::Sender::connect(
                             target_addr,
                             net::SendType::Files(&paths),
@@ -229,7 +229,7 @@ pub fn setup(
     main_window.global::<Logic>().on_pause_transfer({
         let local_transfers = local_transfers.clone();
         move |transfer_id| {
-            log::info!("Pause clicked for transfer: {}", transfer_id,);
+            tracing::info!("Pause clicked for transfer: {}", transfer_id,);
             let mut transfers = local_transfers.lock().unwrap();
             if let Some(transfer) = transfers.iter_mut().find(|t| transfer_id == t.id) {
                 transfer.status = TransferStatus::Paused;
@@ -251,7 +251,7 @@ pub fn setup(
         let local_transfers = local_transfers.clone();
         let config = config.clone();
         move |transfer_id| {
-            log::info!("Resume clicked for transfer: {}", transfer_id,);
+            tracing::info!("Resume clicked for transfer: {}", transfer_id,);
             let mut transfers = local_transfers.lock().unwrap();
             if let Some(transfer) = transfers.iter_mut().find(|t| transfer_id == t.id) {
                 transfer.status = TransferStatus::Resuming;
@@ -284,7 +284,7 @@ pub fn setup(
         .on_open_transfer_folder(move |transfer_id| {
             let completed = local_completed_transfers.lock().unwrap();
             if let Some(t) = completed.iter().find(|x| transfer_id == x.id) {
-                log::info!(
+                tracing::info!(
                     "Opening folder for completed transfer: {}",
                     t.local_dir.display()
                 );
@@ -369,7 +369,7 @@ pub fn setup(
                     )
                     .await
                     {
-                        log::error!("Failed to send text to device: {e}");
+                        tracing::error!("Failed to send text to device: {e}");
                     }
                 });
             }
@@ -401,7 +401,7 @@ pub fn setup(
                     )
                     .await
                     {
-                        log::error!("Failed to send text direct: {e}");
+                        tracing::error!("Failed to send text direct: {e}");
                     }
                 });
             }

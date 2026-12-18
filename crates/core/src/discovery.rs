@@ -104,7 +104,7 @@ pub fn register_service(config: &Config) -> anyhow::Result<ServiceDaemon> {
     )?
     .enable_addr_auto();
 
-    log::info!(
+    tracing::info!(
         "Registering mDNS service: {} ({}) on port {}",
         instance_name,
         hostname_fqdn,
@@ -119,7 +119,7 @@ pub async fn scan_for_receivers(
     tx: mpsc::Sender<DiscoveryEvent>,
     _my_uuid: &str,
 ) -> anyhow::Result<()> {
-    log::info!("Starting mDNS browser scan for receivers...");
+    tracing::info!("Starting mDNS browser scan for receivers...");
     let daemon = ServiceDaemon::new()?;
     let receiver = daemon.browse(SERVICE_TYPE)?;
 
@@ -131,7 +131,7 @@ pub async fn scan_for_receivers(
     loop {
         tokio::select! {
             _ = verify_interval.tick() => {
-                log::debug!("Verifying active mDNS devices...");
+                tracing::debug!("Verifying active mDNS devices...");
                 for fullname in discovered_devices.keys() {
                     let _ = daemon.verify(fullname.clone(), Duration::from_secs(3));
                 }
@@ -166,7 +166,7 @@ pub async fn scan_for_receivers(
                                 };
 
                                 if is_valid {
-                                    log::info!("Resolved target receiver: name={}, uuid={}, addr={}", display_name, device_uuid, socket_addr);
+                                    tracing::info!("Resolved target receiver: name={}, uuid={}, addr={}", display_name, device_uuid, socket_addr);
                                     discovered_devices.insert(fullname.clone(), socket_addr);
 
                                     let device = DiscoveredDevice {
@@ -185,7 +185,7 @@ pub async fn scan_for_receivers(
                     }
 
                     ServiceEvent::ServiceRemoved(_, fullname) => {
-                        log::info!("Receiver service removed from mDNS: {}", fullname);
+                        tracing::info!("Receiver service removed from mDNS: {}", fullname);
                         if discovered_devices.remove(&fullname).is_some() && tx.send(DiscoveryEvent::DeviceLost(fullname)).await.is_err() {
                             break;
                         }

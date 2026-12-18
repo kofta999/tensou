@@ -252,23 +252,23 @@ impl ConsentRegistry {
     }
 
     pub fn accept(&self, transfer_id: uuid::Uuid) {
-        log::debug!(
+        tracing::debug!(
             "ConsentRegistry::accept: trying to accept transfer_id={}",
             transfer_id
         );
         let mut pending = self.pending.lock().unwrap();
-        log::debug!(
+        tracing::debug!(
             "ConsentRegistry::accept: pending keys: {:?}",
             pending.keys().collect::<Vec<_>>()
         );
         if let Some(tx) = pending.remove(&transfer_id) {
-            log::debug!(
+            tracing::debug!(
                 "ConsentRegistry::accept: found sender for transfer_id={}",
                 transfer_id
             );
             let _ = tx.send(true);
         } else {
-            log::warn!(
+            tracing::warn!(
                 "ConsentRegistry::accept: SENDER NOT FOUND for transfer_id={}",
                 transfer_id
             );
@@ -276,7 +276,7 @@ impl ConsentRegistry {
     }
 
     pub fn reject(&self, transfer_id: uuid::Uuid) {
-        log::debug!(
+        tracing::debug!(
             "ConsentRegistry::reject: trying to reject transfer_id={}",
             transfer_id
         );
@@ -304,7 +304,7 @@ impl TransferConsentHandler for GuiConsentHandler {
         let transfer_id = uuid::Uuid::new_v4();
         let (tx, rx) = oneshot::channel();
 
-        log::debug!(
+        tracing::debug!(
             "GuiConsentHandler::request_consent: generated transfer_id={}",
             transfer_id
         );

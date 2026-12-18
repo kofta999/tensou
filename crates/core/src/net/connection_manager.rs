@@ -25,9 +25,9 @@ impl ConnectionManager {
         let mut endpoint = Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_cfg);
 
-        log::info!("Connecting to remote receiver at {}...", target_addr);
+        tracing::info!("Connecting to remote receiver at {}...", target_addr);
         let connection = endpoint.connect(target_addr, "localhost")?.await?;
-        log::debug!("QUIC connection established with {}", target_addr);
+        tracing::debug!("QUIC connection established with {}", target_addr);
 
         Ok(Self {
             target_addr,
@@ -75,7 +75,7 @@ impl ConnectionManager {
                     observer.on_reconnected(transfer_uuid);
                     return Ok(());
                 }
-                Err(e) => log::warn!("Reconnect attempt {}: {}", attempt, e),
+                Err(e) => tracing::warn!("Reconnect attempt {}: {}", attempt, e),
             }
         }
     }
