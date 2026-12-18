@@ -256,6 +256,7 @@ impl std::fmt::Display for TransferError {
 }
 
 pub trait TransferObserver: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     fn on_transfer_started(
         &self,
         _transfer_id: Uuid,
