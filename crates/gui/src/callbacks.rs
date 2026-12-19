@@ -13,7 +13,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use tensou_core::config::Config;
 use tensou_core::net;
-use tensou_core::net::is_connection_error;
 use tensou_core::protocol::{SenderInfo, TransferError, TransferMode};
 use tensou_core::util::generate_job_name;
 use tokio::sync::mpsc;
@@ -507,11 +506,7 @@ fn send_file_background(
                         // don't fire a redundant TransferFailed event here.
                     }
                     Err(e) => {
-                        let error = if is_connection_error(&e) {
-                            TransferError::ConnectionLoss
-                        } else {
-                            TransferError::Other(e.to_string())
-                        };
+                        let error = net::classify_transfer_error(&e);
                         let _ = tx_clone.send(GuiEvent::TransferFailed {
                             transfer_id: transfer_id.to_string(),
                             error,
@@ -521,11 +516,7 @@ fn send_file_background(
             }
             Ok(None) => {}
             Err(e) => {
-                let error = if is_connection_error(&e) {
-                    TransferError::ConnectionLoss
-                } else {
-                    TransferError::Other(format!("Connection failed: {}", e))
-                };
+                let error = net::classify_transfer_error(&e);
                 let _ = tx_clone.send(GuiEvent::TransferFailed {
                     transfer_id: transfer_id.to_string(),
                     error,
