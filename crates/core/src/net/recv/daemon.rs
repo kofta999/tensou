@@ -30,6 +30,25 @@ pub struct ReceiverDaemon {
     _discovery_daemon: Arc<Mutex<Option<ServiceDaemon>>>,
 }
 
+#[derive(Default)]
+struct ConsentRegistry {
+    transfer_ids: Mutex<HashSet<Uuid>>,
+}
+
+impl ConsentRegistry {
+    fn contains(&self, transfer_id: Uuid) -> bool {
+        self.transfer_ids.lock().unwrap().contains(&transfer_id)
+    }
+
+    fn insert(&self, transfer_id: Uuid) {
+        self.transfer_ids.lock().unwrap().insert(transfer_id);
+    }
+
+    fn remove(&self, transfer_id: Uuid) {
+        self.transfer_ids.lock().unwrap().remove(&transfer_id);
+    }
+}
+
 impl ReceiverDaemon {
     pub fn new(bind_addr: SocketAddr, config: Arc<Mutex<Config>>) -> anyhow::Result<Self> {
         Self::new_with_discovery(bind_addr, config, true)
@@ -75,7 +94,7 @@ impl ReceiverDaemon {
         mut reload_rx: tokio::sync::mpsc::Receiver<()>,
     ) {
         let mut active_transfers: JoinSet<anyhow::Result<()>> = JoinSet::new();
-        let consented_transfers: Arc<Mutex<HashSet<Uuid>>> = Default::default();
+        let consented_transfers: Arc<ConsentRegistry> = Default::default();
 
         loop {
             tokio::select! {
@@ -154,7 +173,7 @@ impl ReceiverDaemon {
     async fn resolve_consent(
         config: &Arc<Mutex<Config>>,
         req: &TransferRequest,
-        consented_transfers: &Arc<Mutex<HashSet<Uuid>>>,
+        consented_transfers: &ConsentRegistry,
         consent: &Arc<dyn TransferConsentHandler>,
         peer: &SocketAddr,
     ) -> bool {
@@ -163,12 +182,7 @@ impl ReceiverDaemon {
             config.auto_accept
         };
 
-        let already_consented = {
-            consented_transfers
-                .lock()
-                .unwrap()
-                .contains(&req.transfer_id)
-        };
+        let already_consented = consented_transfers.contains(req.transfer_id);
 
         if auto_accept || already_consented {
             true
@@ -232,7 +246,7 @@ impl ReceiverDaemon {
         consent: Arc<dyn TransferConsentHandler>,
         parent_cancel_token: &CancellationToken,
         active_transfers: &mut JoinSet<anyhow::Result<()>>,
-        consented_transfers: Arc<Mutex<HashSet<Uuid>>>,
+        consented_transfers: Arc<ConsentRegistry>,
     ) {
         let target_dir_clone = {
             let config = self.config.lock().unwrap();
@@ -274,9 +288,7 @@ impl ReceiverDaemon {
                 };
                 let transfer_id = pending.request.transfer_id;
 
-                {
-                    consented_transfers.lock().unwrap().insert(transfer_id);
-                }
+                consented_transfers.insert(transfer_id);
 
                 match pending
                     .accept(
@@ -300,13 +312,13 @@ impl ReceiverDaemon {
                         )
                         .await;
                         if completed {
-                            consented_transfers.lock().unwrap().remove(&transfer_id);
+                            consented_transfers.remove(transfer_id);
                         }
                     }
                     Ok(AcceptResult::Text) => {
                         observer_clone.on_transfer_complete(transfer_id);
                         let _ = connection.closed().await;
-                        consented_transfers.lock().unwrap().remove(&transfer_id);
+                        consented_transfers.remove(transfer_id);
                     }
                     Err(e) => {
                         let classification = error::resolve_transfer_failure(
@@ -318,7 +330,7 @@ impl ReceiverDaemon {
                         )
                         .await;
                         observer_clone.on_transfer_failed(transfer_id, &classification);
-                        consented_transfers.lock().unwrap().remove(&transfer_id);
+                        consented_transfers.remove(transfer_id);
                     }
                 }
             } else {

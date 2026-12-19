@@ -15,7 +15,7 @@ use crate::{crypto::SkipServerVerification, protocol::TransferObserver};
 pub struct ConnectionManager {
     target_addr: SocketAddr,
     endpoint: quinn::Endpoint,
-    pub(crate) connection: quinn::Connection,
+    connection: quinn::Connection,
 }
 
 impl ConnectionManager {
@@ -44,7 +44,7 @@ impl ConnectionManager {
     }
 
     /// Called when a stream error indicates connection loss.
-    /// Retries with exponential backoff. Returns Ok once re-established.
+    /// Retries with a capped linear backoff (1s, then 2s). Returns Ok once re-established.
     pub async fn reconnect(
         &mut self,
         transfer_uuid: Uuid,
@@ -92,12 +92,16 @@ impl ConnectionManager {
         self.connection.close(code.into(), reason);
     }
 
-    pub async fn close_gracefully(&self) {
+    pub async fn wait_until_closed(&self) {
         self.connection.closed().await;
     }
 
     pub fn connection(&self) -> quinn::Connection {
         self.connection.clone()
+    }
+
+    pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
+        self.connection.close_reason()
     }
 
     fn configure_client() -> anyhow::Result<ClientConfig> {

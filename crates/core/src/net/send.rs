@@ -236,7 +236,7 @@ impl Sender {
         }
 
         tracing::info!("Sender: closing connection gracefully");
-        self.connection_manager.close_gracefully().await;
+        self.connection_manager.wait_until_closed().await;
         tracing::info!("Sender: process_chunks finished successfully");
         Ok(())
     }
@@ -400,7 +400,7 @@ impl Sender {
             Ok(val) => val,
             Err(e) => {
                 if let Some(quinn::ConnectionError::ApplicationClosed(app_close)) =
-                    connection_manager.connection.close_reason()
+                    connection_manager.close_reason()
                 {
                     let reason = String::from_utf8_lossy(&app_close.reason);
                     tracing::warn!("Transfer request rejected by remote: {}", reason);
