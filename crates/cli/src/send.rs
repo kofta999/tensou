@@ -1,4 +1,4 @@
-use crate::args::apply_transport_overrides;
+use crate::args::{TransferArgs, apply_transport_overrides};
 use crate::ui::{
     discovery_picker, greet,
     progress::{self, create_transfer_pb},
@@ -22,22 +22,12 @@ pub struct SendOptions {
     pub paths: Vec<PathBuf>,
     pub ip: Option<IpAddr>,
     pub port: u16,
-    pub name: Option<String>,
-    pub chunk_size: usize,
-    pub streams: u16,
-    pub receive_window: u32,
-    pub stream_window: u32,
+    pub transfer: TransferArgs,
 }
 
 impl SendOptions {
     fn apply_transport(&self, config: &mut Config) {
-        apply_transport_overrides(
-            config,
-            self.chunk_size,
-            self.streams,
-            self.receive_window,
-            self.stream_window,
-        );
+        apply_transport_overrides(config, &self.transfer);
     }
 }
 
@@ -90,7 +80,9 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
 
     options.apply_transport(&mut config);
 
-    if let Some(name) = &options.name {
+    tensou_core::init_transport(config.transport_config);
+
+    if let Some(name) = &options.transfer.name {
         sender_display_name = name.clone();
     }
     let sender_info = tensou_core::protocol::SenderInfo {

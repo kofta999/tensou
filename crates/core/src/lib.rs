@@ -36,7 +36,9 @@ static TRANSPORT: std::sync::OnceLock<config::TransportConfig> = std::sync::Once
 
 /// Initialize the process-wide transport configuration (first call wins).
 pub fn init_transport(cfg: config::TransportConfig) {
-    let _ = TRANSPORT.set(cfg);
+    if TRANSPORT.set(cfg).is_err() {
+        tracing::warn!("transport config already initialized; ignoring later config");
+    }
 }
 
 /// Returns the active transport configuration, falling back to `TransportConfig::default()`.
