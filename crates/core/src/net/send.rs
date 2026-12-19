@@ -47,7 +47,7 @@ impl Sender {
         cancel_token: CancellationToken,
         transfer_id: uuid::Uuid,
     ) -> anyhow::Result<Option<Self>> {
-        log::info!("Preparing transfer manifest for: {:?}", send_type);
+        tracing::info!("Preparing transfer manifest for: {:?}", send_type);
 
         let (request, sessions, small_files_paths) = match send_type {
             SendType::Files(paths) => {
@@ -77,11 +77,11 @@ impl Sender {
         let (mut send, mut recv) = connection_manager.open_bi().await?;
         let buf = rmp_serde::to_vec(&request)?;
 
-        log::debug!("Sending manifest metadata...");
+        tracing::debug!("Sending manifest metadata...");
         send.write_all(&buf).await?;
         send.finish()?;
 
-        log::debug!("Waiting for transfer consent response...");
+        tracing::debug!("Waiting for transfer consent response...");
         let is_accepted = match recv.read_u8().await {
             Ok(val) => val,
             Err(e) => {
@@ -89,7 +89,7 @@ impl Sender {
                     connection_manager.connection.close_reason()
                 {
                     let reason = String::from_utf8_lossy(&app_close.reason);
-                    log::warn!("Transfer request rejected by remote: {}", reason);
+                    tracing::warn!("Transfer request rejected by remote: {}", reason);
                     anyhow::bail!("The receiver rejected your transfer request: {}", reason);
                 }
                 return Err(e.into());
@@ -97,7 +97,7 @@ impl Sender {
         };
 
         if is_accepted == 0 {
-            log::warn!("Transfer request rejected by remote user.");
+            tracing::warn!("Transfer request rejected by remote user.");
             anyhow::bail!("The receiver rejected your transfer request.");
         }
 
@@ -109,13 +109,13 @@ impl Sender {
             return Ok(None);
         };
 
-        log::info!("Transfer accepted. Reading remote states...");
+        tracing::info!("Transfer accepted. Reading remote states...");
         let buf = recv
             .read_to_end(crate::transport().max_request_size)
             .await?;
         let (remote_large_file_states, remote_small_files_state): (HashMap<FileId, State>, State) =
             rmp_serde::from_slice(&buf)?;
-        log::debug!("Successfully loaded remote transfer state.");
+        tracing::debug!("Successfully loaded remote transfer state.");
 
         Ok(Some(Self {
             connection_manager,
@@ -196,14 +196,14 @@ impl Sender {
         observer: Arc<dyn TransferObserver>,
         is_paused: Arc<AtomicBool>,
     ) -> anyhow::Result<()> {
-        log::info!("Sender: starting process_chunks loop");
+        tracing::info!("Sender: starting process_chunks loop");
         loop {
-            log::info!("Sender: starting concurrent small + large transfer");
+            tracing::info!("Sender: starting concurrent small + large transfer");
             let small_done = Arc::new(AtomicBool::new(false));
             let res: anyhow::Result<()> = async {
                 let small_stream = self.open_small_stream().await?;
                 let task_list = self.flatten();
-                log::info!(
+                tracing::info!(
                     "Sender: flatten() returned {} chunks to transfer",
                     task_list.len()
                 );
@@ -240,37 +240,37 @@ impl Sender {
 
             match res {
                 Ok(()) => {
-                    log::info!("Sender: stream_chunks completed successfully, breaking loop");
+                    tracing::info!("Sender: stream_chunks completed successfully, breaking loop");
                     break;
                 }
                 Err(e) if self.cancel_token.is_cancelled() => {
                     let err = if is_paused.load(std::sync::atomic::Ordering::Relaxed) {
-                        log::info!("Sender: transfer paused (connection loss)");
+                        tracing::info!("Sender: transfer paused (connection loss)");
                         protocol::TransferError::ConnectionLoss
                     } else {
-                        log::info!("Sender: transfer cancelled");
+                        tracing::info!("Sender: transfer cancelled");
                         protocol::TransferError::Cancelled
                     };
                     self.close_with_error(&err);
                     return Err(e);
                 }
                 Err(e) if is_connection_error(&e) => {
-                    log::warn!(
+                    tracing::warn!(
                         "Sender: connection error encountered: {:?}. Attempting reconnect...",
                         e
                     );
                     self.reconnect_and_resync(&observer).await?;
                 }
                 Err(e) => {
-                    log::error!("Sender: fatal error in stream_chunks: {:?}", e);
+                    tracing::error!("Sender: fatal error in stream_chunks: {:?}", e);
                     return Err(e);
                 }
             }
         }
 
-        log::info!("Sender: closing connection gracefully");
+        tracing::info!("Sender: closing connection gracefully");
         self.connection_manager.close_gracefully().await;
-        log::info!("Sender: process_chunks finished successfully");
+        tracing::info!("Sender: process_chunks finished successfully");
         Ok(())
     }
 
@@ -333,14 +333,14 @@ impl Sender {
         observer: &Arc<dyn TransferObserver>,
     ) -> anyhow::Result<()> {
         // Tell receiver how many chunks to expect in this batch
-        log::info!(
+        tracing::info!(
             "Sender: opening uni stream to send chunk count ({})",
             tasks.len()
         );
         let mut header = self.connection_manager.open_uni().await?;
         header.write_all(&rmp_serde::to_vec(&tasks.len())?).await?;
         header.finish()?;
-        log::debug!("Sender: chunk count header sent successfully");
+        tracing::debug!("Sender: chunk count header sent successfully");
 
         let mut tasks = tasks.into_iter();
         let mut in_flight = JoinSet::new();

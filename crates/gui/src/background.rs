@@ -24,7 +24,7 @@ pub fn spawn_discovery(
             let mut devices = local_devices.lock().unwrap();
             match event {
                 DiscoveryEvent::DeviceFound(discovered_device) => {
-                    log::info!(
+                    tracing::info!(
                         "Discovered device: name={}, uuid={}, os={}",
                         discovered_device.display_name,
                         discovered_device.device_uuid,

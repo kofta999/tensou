@@ -1,10 +1,13 @@
-use crate::create_transfer_pb;
-use anstyle::{AnsiColor, Style};
+use crate::args::apply_transport_overrides;
+use crate::ui::{
+    consent, greet,
+    progress::{self, create_transfer_pb},
+    style::{RED, style_text},
+};
 use async_trait::async_trait;
 use indicatif::{MultiProgress, ProgressBar};
 use std::{
     collections::HashMap,
-    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
@@ -33,10 +36,6 @@ pub struct ReceiveOptions {
     pub stream_window: u32,
 }
 
-fn style_text(style: Style, text: impl std::fmt::Display) -> String {
-    format!("{}{}{}", style, text, style.render_reset())
-}
-
 struct ActiveReceive {
     job_name: String,
     pb: ProgressBar,
@@ -58,6 +57,18 @@ struct CliReceiveTransfer {
     active: Mutex<HashMap<Uuid, ActiveReceive>>,
     files_completed: Arc<AtomicU64>,
     start: Instant,
+}
+
+impl ReceiveOptions {
+    fn apply_transport(&self, config: &mut Config) {
+        apply_transport_overrides(
+            config,
+            self.chunk_size,
+            self.streams,
+            self.receive_window,
+            self.stream_window,
+        );
+    }
 }
 
 impl CliReceiveTransfer {
@@ -129,8 +140,7 @@ impl TransferObserver for CliReceiveTransfer {
     fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
         if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
             entry.pb.finish_and_clear();
-            let red = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Red)));
-            anstream::println!("{}", style_text(red, format!("Failed: {}", error)));
+            anstream::println!("{}", style_text(RED, format!("Failed: {}", error)));
         }
     }
 }
@@ -147,50 +157,7 @@ impl TransferConsentHandler for CliConsent {
         sender_info: &SenderInfo,
         job_name: &str,
     ) -> bool {
-        let green = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Green)));
-        let cyan = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Cyan)));
-        let yellow = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Yellow)));
-
-        if self.auto_accept {
-            tracing::info!(
-                target: "tensou::cli",
-                "Auto-accepting transfer from {} ({})",
-                sender_info.display_name,
-                peer
-            );
-            anstream::println!();
-            anstream::print!("{}", style_text(green, "Incoming transfer from"));
-            anstream::print!(" ");
-            anstream::print!("{}", style_text(cyan, sender_info.display_name.as_str()));
-            anstream::print!(" ({})", peer);
-            anstream::print!(" ");
-            anstream::println!("{}", style_text(yellow, "auto-accepting"));
-            return true;
-        }
-
-        let job_name = job_name.to_string();
-        let sender_info = sender_info.clone();
-        let peer_str = peer.to_string();
-
-        match tokio::task::spawn_blocking(move || {
-            anstream::println!();
-            anstream::print!("{}", style_text(green, "Incoming transfer from"));
-            anstream::print!(" ");
-            anstream::print!("{}", style_text(cyan, sender_info.display_name.as_str()));
-            anstream::println!(" ({})", peer_str);
-            anstream::stdout().flush()?;
-            let prompt = format!(
-                "{} {}?",
-                style_text(green, "Accept"),
-                style_text(cyan, format!("'{}'", job_name))
-            );
-            inquire::Confirm::new(&prompt).with_default(false).prompt()
-        })
-        .await
-        {
-            Ok(Ok(accepted)) => accepted,
-            _ => false,
-        }
+        consent::display(self.auto_accept, sender_info, &peer, job_name).await
     }
 }
 
@@ -207,7 +174,7 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
 
     let mut config = Config::load_or_create();
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), options.port);
-    let target_path = config.target_dir.clone();
+    options.apply_transport(&mut config);
 
     if let Some(path) = options.output_path {
         std::fs::create_dir_all(&path)?;
@@ -222,49 +189,20 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         config.display_name = name;
     }
 
-    config.transport_config.chunk_size = options.chunk_size;
-    config.transport_config.max_concurrent_streams = options.streams;
-    config.transport_config.quic_stream_receive_window = options.stream_window;
-    config.transport_config.quic_receive_window = options.receive_window;
-
+    let target_path = config.target_dir.clone();
     let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config)))?;
 
     let observer = CliReceiveTransfer::new();
     let files_completed = observer.files_completed.clone();
     let start = observer.start;
 
-    let green = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Green)));
-    let cyan = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Cyan)));
-    let yellow = Style::new().fg_color(Some(anstyle::Color::Ansi(AnsiColor::Yellow)));
-
-    anstream::println!("{}", style_text(green, "Listening on port:"));
-    anstream::print!(" ");
-    anstream::println!(
-        "{}",
-        style_text(cyan, daemon.local_addr()?.port().to_string().as_str())
+    greet::receiver::setup(
+        options.auto_accept,
+        &target_path.to_string_lossy(),
+        daemon.local_addr()?.port(),
     );
-    anstream::println!("{}", style_text(green, "Saving files to:"));
-    anstream::print!(" ");
-    anstream::println!(
-        "{}",
-        style_text(cyan, target_path.display().to_string().as_str())
-    );
-    if options.auto_accept {
-        anstream::println!("{}", style_text(yellow, "Auto-accept:"));
-        anstream::print!(" ");
-        anstream::println!(
-            "{}",
-            style_text(cyan, "on (all incoming transfers will be accepted)")
-        );
-    }
-    anstream::println!(
-        "{}",
-        style_text(yellow, "   Waiting for incoming transfers...")
-    );
-    anstream::println!();
 
     tracing::info!(
-        target: "tensou::cli",
         port = options.port,
         target_dir = ?target_path,
         auto_accept = options.auto_accept,
@@ -284,22 +222,7 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         )
         .await;
 
-    let elapsed = start.elapsed();
     let files_count = files_completed.load(Ordering::Relaxed);
-
-    anstream::println!(
-        "\n{} {} file(s) received in {:.1}s",
-        style_text(green, "✓ Receiver session ended:"),
-        style_text(cyan, files_count.to_string().as_str()),
-        elapsed.as_secs_f64()
-    );
-
-    tracing::info!(
-        target: "tensou::cli",
-        files = files_count,
-        duration_secs = elapsed.as_secs_f64(),
-        "Receiver session ended"
-    );
-
+    progress::display_receiver_summary(files_count, start);
     Ok(())
 }
