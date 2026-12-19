@@ -20,12 +20,10 @@ pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     let _log_guard = match &cli.command {
-        Some(Commands::Send {
-            verbose, log_file, ..
-        })
-        | Some(Commands::Receive {
-            verbose, log_file, ..
-        }) => logging::init(*verbose, log_file.as_deref())?,
+        Some(Commands::Send { logging_args, .. })
+        | Some(Commands::Receive { logging_args, .. }) => {
+            logging::init(logging_args.verbose, logging_args.log_file.as_deref())?
+        }
         None => logging::init(0, None)?,
     };
 

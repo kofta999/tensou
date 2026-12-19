@@ -67,6 +67,17 @@ pub(crate) fn apply_transport_overrides(
     }
 }
 
+#[derive(Args, Debug)]
+pub struct LoggingArgs {
+    /// Increase logging verbosity (repeat for more: -v, -vv, -vvv)
+    #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Write logs to a file instead of the default state-dir log
+    #[arg(long)]
+    pub log_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Send a file or folder over the local network
@@ -86,13 +97,8 @@ pub enum Commands {
         #[command(flatten)]
         transfer_args: TransferArgs,
 
-        /// Increase logging verbosity (repeat for more: -v, -vv, -vvv)
-        #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
-        verbose: u8,
-
-        /// Write logs to a file instead of the default state-dir log
-        #[arg(long)]
-        log_file: Option<PathBuf>,
+        #[command(flatten)]
+        logging_args: LoggingArgs,
     },
 
     /// Listen for incoming file transfers
@@ -116,13 +122,8 @@ pub enum Commands {
         #[command(flatten)]
         transfer_args: TransferArgs,
 
-        /// Increase logging verbosity (repeat for more: -v, -vv, -vvv)
-        #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
-        verbose: u8,
-
-        /// Write logs to a file instead of the default state-dir log
-        #[arg(long)]
-        log_file: Option<PathBuf>,
+        #[command(flatten)]
+        logging_args: LoggingArgs,
     },
 }
 
