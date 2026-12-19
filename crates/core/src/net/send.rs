@@ -4,7 +4,7 @@ use crate::{
     net::{classify_transfer_error, connection_manager::ConnectionManager},
     protocol::{
         self, Manifest, Metadata, SenderInfo, State, TransferError, TransferObserver,
-        TransferPayload, TransferRequest,
+        TransferPayload, TransferRequest, wire,
     },
 };
 use std::{
@@ -74,32 +74,7 @@ impl Sender {
         };
 
         let connection_manager = ConnectionManager::connect(server_addr).await?;
-        let (mut send, mut recv) = connection_manager.open_bi().await?;
-        let buf = rmp_serde::to_vec(&request)?;
-
-        tracing::debug!("Sending manifest metadata...");
-        send.write_all(&buf).await?;
-        send.finish()?;
-
-        tracing::debug!("Waiting for transfer consent response...");
-        let is_accepted = match recv.read_u8().await {
-            Ok(val) => val,
-            Err(e) => {
-                if let Some(quinn::ConnectionError::ApplicationClosed(app_close)) =
-                    connection_manager.connection.close_reason()
-                {
-                    let reason = String::from_utf8_lossy(&app_close.reason);
-                    tracing::warn!("Transfer request rejected by remote: {}", reason);
-                    anyhow::bail!("The receiver rejected your transfer request: {}", reason);
-                }
-                return Err(e.into());
-            }
-        };
-
-        if is_accepted == 0 {
-            tracing::warn!("Transfer request rejected by remote user.");
-            anyhow::bail!("The receiver rejected your transfer request.");
-        }
+        let recv = Self::send_request_and_read_acceptance(&connection_manager, &request).await?;
 
         let Some(sessions) = sessions else {
             return Ok(None);
@@ -110,11 +85,8 @@ impl Sender {
         };
 
         tracing::info!("Transfer accepted. Reading remote states...");
-        let buf = recv
-            .read_to_end(crate::transport().max_request_size)
-            .await?;
-        let (remote_large_file_states, remote_small_files_state): (HashMap<FileId, State>, State) =
-            rmp_serde::from_slice(&buf)?;
+        let (remote_large_file_states, remote_small_files_state) =
+            Self::read_remote_states(recv).await?;
         tracing::debug!("Successfully loaded remote transfer state.");
 
         Ok(Some(Self {
@@ -190,6 +162,39 @@ impl Sender {
         self.connection_manager.close_with(0, b"");
     }
 
+    async fn transfer_once(&mut self, observer: &Arc<dyn TransferObserver>) -> anyhow::Result<()> {
+        let small_done = Arc::new(AtomicBool::new(false));
+        let small_stream = self.open_small_stream().await?;
+        let small_done_c = small_done.clone();
+        let cancel_token = self.cancel_token.clone();
+        let transfer_id = self.transfer_id;
+        let observer_c = observer.clone();
+        let task_list = self.flatten();
+        tracing::info!(
+            "Sender: flatten() returned {} chunks to transfer",
+            task_list.len()
+        );
+
+        let small_fut = async move {
+            if let Some((stream, targets)) = small_stream {
+                Self::stream_small_files_on(stream, targets, cancel_token, transfer_id, observer_c)
+                    .await?;
+            }
+            small_done_c.store(true, std::sync::atomic::Ordering::Relaxed);
+            anyhow::Ok(())
+        };
+
+        let large_fut = self.stream_chunks(task_list, observer);
+        let res = tokio::try_join!(small_fut, large_fut);
+
+        if small_done.load(std::sync::atomic::Ordering::Relaxed) {
+            self.is_small_files_done = true;
+        }
+
+        res?;
+        Ok(())
+    }
+
     /// Outer loop: stream chunks, reconnect on connection loss, re-derive remaining work.
     pub async fn process_chunks(
         &mut self,
@@ -199,46 +204,8 @@ impl Sender {
         tracing::info!("Sender: starting process_chunks loop");
         loop {
             tracing::info!("Sender: starting concurrent small + large transfer");
-            let small_done = Arc::new(AtomicBool::new(false));
-            let res: anyhow::Result<()> = async {
-                let small_stream = self.open_small_stream().await?;
-                let task_list = self.flatten();
-                tracing::info!(
-                    "Sender: flatten() returned {} chunks to transfer",
-                    task_list.len()
-                );
 
-                let small_done_c = small_done.clone();
-                let cancel_token = self.cancel_token.clone();
-                let transfer_id = self.transfer_id;
-                let observer_c = observer.clone();
-
-                let small_fut = async move {
-                    if let Some((stream, targets)) = small_stream {
-                        Self::stream_small_files_on(
-                            stream,
-                            targets,
-                            cancel_token,
-                            transfer_id,
-                            observer_c,
-                        )
-                        .await?;
-                    }
-                    small_done_c.store(true, std::sync::atomic::Ordering::Relaxed);
-                    anyhow::Ok(())
-                };
-
-                let large_fut = self.stream_chunks(task_list, &observer);
-                tokio::try_join!(small_fut, large_fut)?;
-                Ok(())
-            }
-            .await;
-
-            if small_done.load(std::sync::atomic::Ordering::Relaxed) {
-                self.is_small_files_done = true;
-            }
-
-            match res {
+            match self.transfer_once(&observer).await {
                 Ok(()) => {
                     tracing::info!("Sender: stream_chunks completed successfully, breaking loop");
                     break;
@@ -399,11 +366,7 @@ impl Sender {
         let (header, buf) = session.get_chunk(chunk_id).await?;
         let buf_len = buf.len() as u64;
 
-        let header_bytes = rmp_serde::to_vec(&header)?;
-        stream.write_u32(header_bytes.len() as u32).await?;
-        stream.write_all(&header_bytes).await?;
-        stream.write_all(&buf).await?;
-        stream.finish()?;
+        wire::send_large_file(&mut stream, &header, &buf).await?;
 
         observer.on_chunk_transferred(transfer_id, buf_len);
         Ok(())
@@ -422,23 +385,53 @@ impl Sender {
         Ok(())
     }
 
-    /// Re-sends the stored TransferRequest (same UUID) and reads fresh bitvec from receiver.
-    async fn resend_manifest(&self) -> anyhow::Result<(HashMap<FileId, State>, State)> {
-        let (mut send, mut recv) = self.connection_manager.open_bi().await?;
-        let buf = rmp_serde::to_vec(&self.request)?;
+    async fn send_request_and_read_acceptance(
+        connection_manager: &ConnectionManager,
+        request: &TransferRequest,
+    ) -> anyhow::Result<quinn::RecvStream> {
+        let (mut send, mut recv) = connection_manager.open_bi().await?;
+        let buf = rmp_serde::to_vec(request)?;
+        tracing::debug!("Sending manifest metadata...");
         send.write_all(&buf).await?;
         send.finish()?;
 
-        // Read consent byte (receiver auto-accepts on UUID match)
-        let accepted = recv.read_u8().await?;
-        if accepted == 0 {
-            anyhow::bail!("Receiver rejected reconnect");
+        tracing::debug!("Waiting for transfer consent response...");
+        let is_accepted = match recv.read_u8().await {
+            Ok(val) => val,
+            Err(e) => {
+                if let Some(quinn::ConnectionError::ApplicationClosed(app_close)) =
+                    connection_manager.connection.close_reason()
+                {
+                    let reason = String::from_utf8_lossy(&app_close.reason);
+                    tracing::warn!("Transfer request rejected by remote: {}", reason);
+                    anyhow::bail!("The receiver rejected your transfer request: {}", reason);
+                }
+                return Err(e.into());
+            }
+        };
+
+        if is_accepted == 0 {
+            tracing::warn!("Transfer request rejected by remote user.");
+            anyhow::bail!("The receiver rejected your transfer request.");
         }
 
+        Ok(recv)
+    }
+
+    async fn read_remote_states(
+        mut recv: quinn::RecvStream,
+    ) -> anyhow::Result<(HashMap<FileId, State>, State)> {
         let buf = recv
             .read_to_end(crate::transport().max_request_size)
             .await?;
         Ok(rmp_serde::from_slice(&buf)?)
+    }
+
+    /// Re-sends the stored TransferRequest (same UUID) and reads fresh bitvec from receiver.
+    async fn resend_manifest(&self) -> anyhow::Result<(HashMap<FileId, State>, State)> {
+        let recv =
+            Self::send_request_and_read_acceptance(&self.connection_manager, &self.request).await?;
+        Self::read_remote_states(recv).await
     }
 
     fn flatten(&self) -> Vec<(FileId, ChunkIndex)> {
@@ -472,17 +465,7 @@ impl Sender {
             let task = res?;
             let file_name = task.metadata.relative_path.as_str();
 
-            let path_bytes = task.metadata.relative_path.as_bytes();
-            let total_size = std::mem::size_of::<u64>() * 3 + path_bytes.len() + task.data.len();
-
-            let mut buf = Vec::<u8>::with_capacity(total_size);
-            buf.extend_from_slice(&(task.metadata.relative_path.len() as u64).to_be_bytes());
-            buf.extend_from_slice(path_bytes);
-            buf.extend_from_slice(&task.metadata.modified.to_be_bytes());
-            buf.extend_from_slice(&task.metadata.size.to_be_bytes());
-            buf.extend_from_slice(&task.data);
-
-            sender.write_all(&buf).await?;
+            wire::send_small_file(sender, &task.metadata, &task.data).await?;
 
             observer.on_file_complete(transfer_id, file_name);
             observer.on_chunk_transferred(transfer_id, task.metadata.size);

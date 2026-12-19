@@ -1,16 +1,10 @@
+use crate::protocol::TransferObserver;
 use crate::{
     FileId,
     disk::{ReceiveSession, SmallFilePayload, TransferStaging},
-    protocol::{
-        ChunkHeader, TransferObserver,
-    },
-    util::is_safe_relative_path,
+    protocol::wire,
 };
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -40,20 +34,7 @@ impl Receiver {
                 }
 
                 res = async {
-                    let path_len = reader.read_u64().await? as usize;
-                    let mut path_buf = vec![0u8; path_len];
-                    reader.read_exact(&mut path_buf).await?;
-                    let relative_path = String::from_utf8(path_buf)?;
-
-                    if !is_safe_relative_path(Path::new(&relative_path)) {
-                        anyhow::bail!("Invalid path")
-                    }
-
-                    let modified = reader.read_u64().await?;
-
-                    let data_len = reader.read_u64().await? as usize;
-                    let mut data = vec![0u8; data_len];
-                    reader.read_exact(&mut data).await?;
+                    let (relative_path, modified, data) = wire::read_small_file(reader).await?;
 
                     if tx
                         .send(SmallFilePayload {
@@ -185,14 +166,7 @@ impl Receiver {
                         return anyhow::Ok(());
                     }
                     res = async {
-                        let header_len = chunk_stream.read_u32().await?;
-                        let mut header_buf = vec![0u8; header_len as usize];
-                        chunk_stream.read_exact(&mut header_buf).await?;
-                        let header: ChunkHeader = rmp_serde::from_slice(&header_buf)?;
-
-                        let data_buf = chunk_stream
-                            .read_to_end(crate::transport().chunk_size)
-                            .await?;
+                        let (header, data_buf) = wire::read_large_file(&mut chunk_stream).await?;
                         let session = sessions_clone
                             .get(&header.file_id)
                             .ok_or_else(|| anyhow::anyhow!("Invalid file_id from client"))?;
