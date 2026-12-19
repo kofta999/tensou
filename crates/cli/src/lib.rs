@@ -1,10 +1,6 @@
 use clap::Parser;
 
-use crate::{
-    args::{Commands, TransferArgs},
-    receive::ReceiveOptions,
-    send::SendOptions,
-};
+use crate::{args::Commands, receive::ReceiveOptions, send::SendOptions};
 mod args;
 mod logging;
 mod receive;
@@ -24,12 +20,10 @@ pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     let _log_guard = match &cli.command {
-        Some(Commands::Send {
-            verbose, log_file, ..
-        })
-        | Some(Commands::Receive {
-            verbose, log_file, ..
-        }) => logging::init(*verbose, log_file.as_deref())?,
+        Some(Commands::Send { logging_args, .. })
+        | Some(Commands::Receive { logging_args, .. }) => {
+            logging::init(logging_args.verbose, logging_args.log_file.as_deref())?
+        }
         None => logging::init(0, None)?,
     };
 
@@ -38,25 +32,14 @@ pub async fn run() -> anyhow::Result<()> {
             paths,
             ip,
             port,
-            transfer_args:
-                TransferArgs {
-                    name,
-                    chunk_size,
-                    stream_window,
-                    streams,
-                    receive_window,
-                },
+            transfer_args,
             ..
         }) => {
             send::run(SendOptions {
                 paths,
                 ip,
                 port,
-                name,
-                chunk_size,
-                streams,
-                receive_window,
-                stream_window,
+                transfer: transfer_args,
             })
             .await
         }
@@ -65,14 +48,7 @@ pub async fn run() -> anyhow::Result<()> {
             output,
             mode,
             auto_accept,
-            transfer_args:
-                TransferArgs {
-                    name,
-                    chunk_size,
-                    stream_window,
-                    streams,
-                    receive_window,
-                },
+            transfer_args,
             ..
         }) => {
             receive::run(ReceiveOptions {
@@ -80,11 +56,7 @@ pub async fn run() -> anyhow::Result<()> {
                 output_path: output,
                 mode: mode.map(Into::into),
                 auto_accept,
-                name,
-                chunk_size,
-                streams,
-                receive_window,
-                stream_window,
+                transfer: transfer_args,
             })
             .await
         }

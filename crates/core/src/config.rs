@@ -149,7 +149,6 @@ impl Config {
         {
             match toml::from_str::<Config>(&content) {
                 Ok(config) => {
-                    crate::init_transport(config.transport_config.clone());
                     return config;
                 }
                 Err(e) => tracing::error!("Config parsing error: {e}"),
@@ -159,7 +158,6 @@ impl Config {
         // Fallback to default, write it to disk
         let default_config = Config::default();
         let _ = default_config.save();
-        crate::init_transport(default_config.transport_config.clone());
         default_config
     }
 

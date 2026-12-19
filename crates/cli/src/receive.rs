@@ -1,4 +1,4 @@
-use crate::args::apply_transport_overrides;
+use crate::args::{TransferArgs, apply_transport_overrides};
 use crate::ui::{
     consent, greet,
     progress::{self, create_transfer_pb},
@@ -29,11 +29,7 @@ pub struct ReceiveOptions {
     pub output_path: Option<PathBuf>,
     pub mode: Option<TransferMode>,
     pub auto_accept: bool,
-    pub name: Option<String>,
-    pub chunk_size: usize,
-    pub streams: u16,
-    pub receive_window: u32,
-    pub stream_window: u32,
+    pub transfer: TransferArgs,
 }
 
 struct ActiveReceive {
@@ -61,13 +57,7 @@ struct CliReceiveTransfer {
 
 impl ReceiveOptions {
     fn apply_transport(&self, config: &mut Config) {
-        apply_transport_overrides(
-            config,
-            self.chunk_size,
-            self.streams,
-            self.receive_window,
-            self.stream_window,
-        );
+        apply_transport_overrides(config, &self.transfer);
     }
 }
 
@@ -185,9 +175,11 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         config.transfer_mode = m;
     }
 
-    if let Some(name) = options.name {
+    if let Some(name) = options.transfer.name {
         config.display_name = name;
     }
+
+    tensou_core::init_transport(config.transport_config.clone());
 
     let target_path = config.target_dir.clone();
     let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config)))?;
