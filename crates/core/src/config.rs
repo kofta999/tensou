@@ -152,7 +152,7 @@ impl Config {
                     crate::init_transport(config.transport_config.clone());
                     return config;
                 }
-                Err(e) => log::error!("Config parsing error: {e}"),
+                Err(e) => tracing::error!("Config parsing error: {e}"),
             }
         }
 

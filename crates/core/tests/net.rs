@@ -551,7 +551,7 @@ async fn test_reconnect_resumes_after_connection_drop() -> anyhow::Result<()> {
         fn on_chunk_transferred(&self, _id: Uuid, _bytes: u64) {
             let mut dropped = self.dropped.lock().unwrap();
             if !*dropped && let Some(conn) = self.conn.lock().unwrap().take() {
-                log::warn!("TEST: Simulating connection drop by closing connection...");
+                tracing::warn!("TEST: Simulating connection drop by closing connection...");
                 conn.close(0u32.into(), b"SimulatedNetworkDrop");
                 *dropped = true;
             }

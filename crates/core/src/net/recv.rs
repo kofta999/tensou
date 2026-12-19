@@ -88,7 +88,7 @@ impl ReceiverDaemon {
                 Some(()) = reload_rx.recv() => {
                     let mut guard = self._discovery_daemon.lock().unwrap();
                     if guard.is_some() {
-                        log::info!("Config update detected, reloading mDNS service...");
+                        tracing::info!("Config update detected, reloading mDNS service...");
                         let config = self.config.lock().unwrap().clone();
                         if let Ok(new_daemon) = discovery::register_service(&config) {
                             *guard = Some(new_daemon);
@@ -102,10 +102,10 @@ impl ReceiverDaemon {
             }}
         }
 
-        log::info!("Waiting for active transfers to safely flush to disk...");
+        tracing::info!("Waiting for active transfers to safely flush to disk...");
         while let Some(res) = active_transfers.join_next().await {
             if let Err(e) = res {
-                log::error!("Transfer handler task panicked: {e:?}");
+                tracing::error!("Transfer handler task panicked: {e:?}");
             }
         }
     }
@@ -135,7 +135,7 @@ impl ReceiverDaemon {
 
         while let Some(res) = active_transfers.try_join_next() {
             if let Err(e) = res {
-                log::error!("Transfer handler task panicked: {e:?}");
+                tracing::error!("Transfer handler task panicked: {e:?}");
             }
         }
 
@@ -148,11 +148,11 @@ impl ReceiverDaemon {
             {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(e)) => {
-                    log::error!("Quinn connection establishment failed: {e}");
+                    tracing::error!("Quinn connection establishment failed: {e}");
                     return anyhow::Ok(());
                 }
                 Err(_) => {
-                    log::warn!("Connection handshake timed out.");
+                    tracing::warn!("Connection handshake timed out.");
                     return anyhow::Ok(());
                 }
             };
@@ -235,7 +235,7 @@ impl ReceiverDaemon {
                                                 consented_transfers.lock().unwrap().remove(&transfer_id);
                                             }
                                             Err(e) => {
-                                                log::error!("Transfer chunk processing error: {e}");
+                                                tracing::error!("Transfer chunk processing error: {e}");
                                                 let classification = match tokio::time::timeout(
                                                     std::time::Duration::from_millis(
                                                         crate::transport()
@@ -302,15 +302,15 @@ impl ReceiverDaemon {
                             }
                         }
                     } else {
-                        log::info!("Transfer from {} was rejected.", peer);
+                        tracing::info!("Transfer from {} was rejected.", peer);
                         pending.reject().await?;
                     }
                 }
                 Ok(Err(e)) => {
-                    log::error!("Handshake manifest read failed! {e}");
+                    tracing::error!("Handshake manifest read failed! {e}");
                 }
                 Err(_) => {
-                    log::warn!("Timed out waiting for manifest from {peer}");
+                    tracing::warn!("Timed out waiting for manifest from {peer}");
                 }
             };
 
@@ -357,7 +357,7 @@ pub(super) struct PendingTransfer {
 
 impl PendingTransfer {
     pub async fn read_request(connection: quinn::Connection) -> anyhow::Result<Self> {
-        log::debug!(
+        tracing::debug!(
             "Receiving handshake request from {}...",
             connection.remote_address()
         );
@@ -630,17 +630,17 @@ impl Receiver {
     }
 
     async fn process_large_files(self, cancel_token: CancellationToken) -> anyhow::Result<()> {
-        log::info!("Receiver: starting process_chunks");
+        tracing::info!("Receiver: starting process_chunks");
         let mut join_set = tokio::task::JoinSet::new();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(
             crate::transport().max_concurrent_streams.into(),
         ));
 
-        log::debug!("Receiver: waiting to accept uni stream for chunk count");
+        tracing::debug!("Receiver: waiting to accept uni stream for chunk count");
         let mut recv = self.connection.accept_uni().await?;
         let buf = recv.read_to_end(64).await?;
         let chunk_count: usize = rmp_serde::from_slice(&buf)?;
-        log::info!("Receiver: expects to receive {} chunks", chunk_count);
+        tracing::info!("Receiver: expects to receive {} chunks", chunk_count);
 
         let mut first_error: Option<anyhow::Error> = None;
 
@@ -699,7 +699,7 @@ impl Receiver {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     if !cancel_token.is_cancelled() {
-                        log::error!("Chunk error: {e:?}");
+                        tracing::error!("Chunk error: {e:?}");
                         if first_error.is_none() {
                             first_error = Some(e);
                         }
@@ -707,7 +707,7 @@ impl Receiver {
                 }
                 Err(e) => {
                     if !cancel_token.is_cancelled() {
-                        log::error!("Task panic: {e:?}");
+                        tracing::error!("Task panic: {e:?}");
                         if first_error.is_none() {
                             first_error = Some(anyhow::anyhow!("chunk task panicked: {e}"));
                         }
@@ -731,7 +731,7 @@ impl Receiver {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     if !cancel_token.is_cancelled() {
-                        log::error!("Writer failed: {e:?}");
+                        tracing::error!("Writer failed: {e:?}");
                         if first_error.is_none() {
                             first_error = Some(e);
                         }
@@ -739,7 +739,7 @@ impl Receiver {
                 }
                 Err(e) => {
                     if !cancel_token.is_cancelled() {
-                        log::error!("Writer task panicked: {e:?}");
+                        tracing::error!("Writer task panicked: {e:?}");
                         if first_error.is_none() {
                             first_error = Some(anyhow::anyhow!("writer task panicked: {e}"));
                         }
