@@ -1,5 +1,6 @@
 pub mod manifest;
 mod types;
+pub(crate) mod wire;
 pub use types::*;
 
 #[cfg(test)]
