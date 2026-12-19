@@ -98,7 +98,7 @@ impl ReceiverDaemon {
 
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
-                    self.handle_connection(incoming, &observer, &consent, &parent_cancel_token, &mut active_transfers, consented_transfers.clone());
+                    self.handle_connection(incoming, observer.clone(), consent.clone(), &parent_cancel_token, &mut active_transfers, consented_transfers.clone());
             }}
         }
 
@@ -110,11 +110,128 @@ impl ReceiverDaemon {
         }
     }
 
+    async fn accept_connection(
+        incoming: quinn::Incoming,
+    ) -> Result<quinn::Connection, anyhow::Error> {
+        match timeout(
+            Duration::from_secs(crate::transport().quic_establish_conn_timeout_secs),
+            incoming,
+        )
+        .await
+        {
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(e)) => {
+                tracing::error!("Quinn connection establishment failed: {e}");
+                anyhow::bail!("Quinn connection establishment failed: {e}")
+            }
+            Err(_) => {
+                tracing::warn!("Connection handshake timed out.");
+                anyhow::bail!("Connection handshake timed out.")
+            }
+        }
+    }
+
+    async fn read_transfer_request(
+        connection: &quinn::Connection,
+    ) -> Result<PendingTransfer, anyhow::Error> {
+        match timeout(
+            Duration::from_secs(crate::transport().quic_request_read_timeout_secs),
+            PendingTransfer::read_request(connection.clone()),
+        )
+        .await
+        {
+            Ok(Ok(pending)) => Ok(pending),
+            Ok(Err(e)) => {
+                tracing::error!("Handshake manifest read failed! {e}");
+                anyhow::bail!("Handshake manifest read failed! {e}")
+            }
+            Err(_) => {
+                let peer = connection.remote_address();
+                tracing::warn!("Timed out waiting for manifest from {peer}");
+                anyhow::bail!("Timed out waiting for manifest from {peer}")
+            }
+        }
+    }
+
+    async fn resolve_consent(
+        config: &Arc<Mutex<Config>>,
+        req: &TransferRequest,
+        consented_transfers: &Arc<Mutex<HashSet<Uuid>>>,
+        consent: &Arc<dyn TransferConsentHandler>,
+        peer: &SocketAddr,
+    ) -> bool {
+        let auto_accept = {
+            let config = config.lock().unwrap();
+            config.auto_accept
+        };
+
+        let already_consented = {
+            consented_transfers
+                .lock()
+                .unwrap()
+                .contains(&req.transfer_id)
+        };
+
+        if auto_accept || already_consented {
+            true
+        } else {
+            consent
+                .request_consent(*peer, &req.sender, req.payload.job_name())
+                .await
+        }
+    }
+
+    async fn run_receive_session(
+        observer: &Arc<dyn TransferObserver>,
+        receiver: Receiver,
+        transfer_id: Uuid,
+        connection: &quinn::Connection,
+        peer: &SocketAddr,
+        user_cancel_token: CancellationToken,
+        work_cancel_token: CancellationToken,
+    ) -> bool {
+        observer.on_transfer_started(
+            transfer_id,
+            *peer,
+            receiver.total_full_size,
+            receiver.total_full_size.saturating_sub(receiver.total_size),
+            &receiver.job_name,
+            receiver.total_files,
+            user_cancel_token.clone(),
+        );
+
+        tokio::select! {
+            _ = user_cancel_token.cancelled() => {
+                connection.close(TransferError::Cancelled.to_code().into(), b"");
+                observer.on_transfer_failed(transfer_id, &TransferError::Cancelled);
+                false
+            }
+
+            res = receiver.process_chunks(work_cancel_token.clone(), observer) => {
+                match res {
+                    Ok(_) => {
+                        observer.on_transfer_complete(transfer_id);
+                        true
+                    }
+                    Err(e) => {
+                        tracing::error!("Transfer chunk processing error: {e}");
+                        let classification = error::resolve_transfer_failure(
+                            connection,
+                            &e,
+                            Duration::from_millis(crate::transport().connection_closed_check_timeout_ms)).await;
+                        observer.on_transfer_failed(transfer_id, &classification);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_connection(
         &self,
         incoming: quinn::Incoming,
-        observer: &Arc<dyn TransferObserver>,
-        consent: &Arc<dyn TransferConsentHandler>,
+        observer: Arc<dyn TransferObserver>,
+        consent: Arc<dyn TransferConsentHandler>,
         parent_cancel_token: &CancellationToken,
         active_transfers: &mut JoinSet<anyhow::Result<()>>,
         consented_transfers: Arc<Mutex<HashSet<Uuid>>>,
@@ -124,7 +241,6 @@ impl ReceiverDaemon {
             config.target_dir.clone()
         };
         let observer_clone = observer.clone();
-        let consent_clone = consent.clone();
         // user_cancel_token: given to the GUI/observer — only cancelled by the user explicitly.
         let user_cancel_token = parent_cancel_token.child_token();
         // work_cancel_token: child of user_cancel_token, passed into disk writers.
@@ -140,150 +256,77 @@ impl ReceiverDaemon {
         }
 
         let handler = async move {
-            let connection = match timeout(
-                Duration::from_secs(crate::transport().quic_establish_conn_timeout_secs),
-                incoming,
-            )
-            .await
-            {
-                Ok(Ok(conn)) => conn,
-                Ok(Err(e)) => {
-                    tracing::error!("Quinn connection establishment failed: {e}");
-                    return anyhow::Ok(());
-                }
-                Err(_) => {
-                    tracing::warn!("Connection handshake timed out.");
-                    return anyhow::Ok(());
-                }
-            };
-
+            let connection = Self::accept_connection(incoming).await?;
             let peer = connection.remote_address();
 
-            match timeout(
-                Duration::from_secs(crate::transport().quic_request_read_timeout_secs),
-                PendingTransfer::read_request(connection.clone()),
+            let pending = Self::read_transfer_request(&connection).await?;
+            let is_accepted = Self::resolve_consent(
+                &config_clone,
+                &pending.request,
+                &consented_transfers,
+                &consent,
+                &peer,
             )
-            .await
-            {
-                Ok(Ok(pending)) => {
-                    let auto_accept = {
-                        let config = config_clone.lock().unwrap();
-                        config.auto_accept
-                    };
+            .await;
 
-                    let already_consented = {
-                        consented_transfers
-                            .lock()
-                            .unwrap()
-                            .contains(&pending.request.transfer_id)
-                    };
+            if is_accepted {
+                let mode = {
+                    let config = config_clone.lock().unwrap();
+                    config.transfer_mode
+                };
+                let transfer_id = pending.request.transfer_id;
 
-                    let is_accepted = if auto_accept || already_consented {
-                        true
-                    } else {
-                        consent_clone
-                            .request_consent(
-                                peer,
-                                &pending.request.sender,
-                                pending.request.payload.job_name(),
-                            )
-                            .await
-                    };
+                {
+                    consented_transfers.lock().unwrap().insert(transfer_id);
+                }
 
-                    if is_accepted {
-                        let mode = {
-                            let config = config_clone.lock().unwrap();
-                            config.transfer_mode
-                        };
-                        let transfer_id = pending.request.transfer_id;
-
-                        {
-                            consented_transfers.lock().unwrap().insert(transfer_id);
+                match pending
+                    .accept(
+                        &target_dir_clone,
+                        observer_clone.clone(),
+                        transfer_id,
+                        work_cancel_token.clone(),
+                        mode,
+                    )
+                    .await
+                {
+                    Ok(AcceptResult::File(receiver)) => {
+                        let completed = Self::run_receive_session(
+                            &observer,
+                            receiver,
+                            transfer_id,
+                            &connection,
+                            &peer,
+                            user_cancel_token,
+                            work_cancel_token,
+                        )
+                        .await;
+                        if completed {
+                            consented_transfers.lock().unwrap().remove(&transfer_id);
                         }
-
-                        match pending
-                            .accept(
-                                &target_dir_clone,
-                                observer_clone.clone(),
-                                transfer_id,
-                                work_cancel_token.clone(),
-                                mode,
-                            )
-                            .await
-                        {
-                            Ok(AcceptResult::File(receiver)) => {
-                                observer_clone.on_transfer_started(
-                                    transfer_id,
-                                    peer,
-                                    receiver.total_full_size,
-                                    receiver.total_full_size.saturating_sub(receiver.total_size),
-                                    &receiver.job_name,
-                                    receiver.total_files,
-                                    user_cancel_token.clone(),
-                                );
-
-                                tokio::select! {
-                                    _ = user_cancel_token.cancelled() => {
-                                        connection.close(TransferError::Cancelled.to_code().into(), b"");
-                                        observer_clone.on_transfer_failed(transfer_id, &TransferError::Cancelled);
-                                    }
-
-                                    res = receiver.process_chunks(work_cancel_token.clone(), &observer_clone) => {
-                                        match res {
-                                            Ok(_) => {
-                                                observer_clone.on_transfer_complete(transfer_id);
-                                                consented_transfers.lock().unwrap().remove(&transfer_id);
-                                            }
-                                            Err(e) => {
-                                                tracing::error!("Transfer chunk processing error: {e}");
-                                                let classification = error::resolve_transfer_failure(
-                                                    &connection,
-                                                    &e,
-                                                    Duration::from_millis(crate::transport().connection_closed_check_timeout_ms)).await;
-                                                observer_clone.on_transfer_failed(transfer_id, &classification);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(AcceptResult::Text) => {
-                                observer_clone.on_transfer_complete(transfer_id);
-                                let _ = connection.closed().await;
-
-                                {
-                                    consented_transfers.lock().unwrap().remove(&transfer_id);
-                                }
-                            }
-                            Err(e) => {
-                                let classification = error::resolve_transfer_failure(
-                                    &connection,
-                                    &e,
-                                    Duration::from_millis(
-                                        crate::transport().connection_closed_check_timeout_ms,
-                                    ),
-                                )
-                                .await;
-                                observer_clone.on_transfer_failed(transfer_id, &classification);
-
-                                {
-                                    consented_transfers.lock().unwrap().remove(&transfer_id);
-                                }
-
-                                return anyhow::Ok(());
-                            }
-                        }
-                    } else {
-                        tracing::info!("Transfer from {} was rejected.", peer);
-                        pending.reject().await?;
+                    }
+                    Ok(AcceptResult::Text) => {
+                        observer_clone.on_transfer_complete(transfer_id);
+                        let _ = connection.closed().await;
+                        consented_transfers.lock().unwrap().remove(&transfer_id);
+                    }
+                    Err(e) => {
+                        let classification = error::resolve_transfer_failure(
+                            &connection,
+                            &e,
+                            Duration::from_millis(
+                                crate::transport().connection_closed_check_timeout_ms,
+                            ),
+                        )
+                        .await;
+                        observer_clone.on_transfer_failed(transfer_id, &classification);
+                        consented_transfers.lock().unwrap().remove(&transfer_id);
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::error!("Handshake manifest read failed! {e}");
-                }
-                Err(_) => {
-                    tracing::warn!("Timed out waiting for manifest from {peer}");
-                }
-            };
+            } else {
+                tracing::info!("Transfer from {} was rejected.", peer);
+                pending.reject().await?;
+            }
 
             anyhow::Ok(())
         };
