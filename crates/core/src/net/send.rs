@@ -1,10 +1,10 @@
 use crate::{
     ChunkIndex, FileId,
     disk::{SendSession, SmallFileSendTask},
-    net::{connection_manager::ConnectionManager, is_connection_error},
+    net::{classify_transfer_error, connection_manager::ConnectionManager},
     protocol::{
-        self, Manifest, Metadata, SenderInfo, State, TransferObserver, TransferPayload,
-        TransferRequest,
+        self, Manifest, Metadata, SenderInfo, State, TransferError, TransferObserver,
+        TransferPayload, TransferRequest,
     },
 };
 use std::{
@@ -254,7 +254,7 @@ impl Sender {
                     self.close_with_error(&err);
                     return Err(e);
                 }
-                Err(e) if is_connection_error(&e) => {
+                Err(e) if matches!(classify_transfer_error(&e), TransferError::ConnectionLoss) => {
                     tracing::warn!(
                         "Sender: connection error encountered: {:?}. Attempting reconnect...",
                         e

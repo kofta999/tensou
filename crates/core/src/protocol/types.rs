@@ -220,6 +220,7 @@ pub enum TransferError {
     Cancelled,
     Rejected,
     ConnectionLoss,
+    DiskFull,
     Other(String),
 }
 
@@ -230,6 +231,7 @@ impl TransferError {
             Self::ConnectionLoss => 2,
             Self::Rejected => 3,
             Self::Other(_) => 4,
+            Self::DiskFull => 5,
         }
     }
 
@@ -239,6 +241,7 @@ impl TransferError {
             2 => Some(Self::ConnectionLoss),
             3 => Some(Self::Rejected),
             4 => Some(Self::Other("Transfer failed".to_string())),
+            5 => Some(Self::DiskFull),
             _ => None,
         }
     }
@@ -251,9 +254,12 @@ impl std::fmt::Display for TransferError {
             Self::Rejected => write!(f, "Rejected"),
             Self::ConnectionLoss => write!(f, "Connection Loss"),
             Self::Other(msg) => write!(f, "{}", msg),
+            Self::DiskFull => write!(f, "Not enough disk space"),
         }
     }
 }
+
+impl std::error::Error for TransferError {}
 
 pub trait TransferObserver: Send + Sync {
     #[allow(clippy::too_many_arguments)]

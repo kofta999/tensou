@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     discovery,
     disk::{ReceiveSession, SmallFilePayload, TransferStaging},
-    net::is_connection_error,
+    net::error,
     protocol::{
         self, ChunkHeader, TransferConsentHandler, TransferError, TransferMode, TransferObserver,
         TransferPayload, TransferRequest,
@@ -236,33 +236,10 @@ impl ReceiverDaemon {
                                             }
                                             Err(e) => {
                                                 tracing::error!("Transfer chunk processing error: {e}");
-                                                let classification = match tokio::time::timeout(
-                                                    std::time::Duration::from_millis(
-                                                        crate::transport()
-                                                            .connection_closed_check_timeout_ms,
-                                                    ),
-                                                    connection.closed(),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(quinn::ConnectionError::ApplicationClosed(app_close)) => {
-                                                        let code = u64::from(app_close.error_code) as u32;
-                                                        TransferError::from_code(code)
-                                                            .unwrap_or(TransferError::ConnectionLoss)
-                                                    }
-                                                    Ok(_) => TransferError::ConnectionLoss,
-                                                    // Timed out or connection not yet closed — fall back
-                                                    // to the original error-based classification.
-                                                    Err(_) => {
-                                                        let classification = if is_connection_error(&e) {
-                                                            TransferError::ConnectionLoss
-                                                        } else {
-                                                            TransferError::Other(e.to_string())
-                                                        };
-                                                        connection.close(classification.to_code().into(), b"");
-                                                        classification
-                                                    }
-                                                };
+                                                let classification = error::resolve_transfer_failure(
+                                                    &connection,
+                                                    &e,
+                                                    Duration::from_millis(crate::transport().connection_closed_check_timeout_ms)).await;
                                                 observer_clone.on_transfer_failed(transfer_id, &classification);
                                             }
                                         }
@@ -278,20 +255,14 @@ impl ReceiverDaemon {
                                 }
                             }
                             Err(e) => {
-                                let classification = if is_connection_error(&e) {
-                                    let close_err = connection.closed().await;
-                                    if let quinn::ConnectionError::ApplicationClosed(app_close) =
-                                        close_err
-                                    {
-                                        let code = u64::from(app_close.error_code) as u32;
-                                        TransferError::from_code(code)
-                                            .unwrap_or(TransferError::ConnectionLoss)
-                                    } else {
-                                        TransferError::ConnectionLoss
-                                    }
-                                } else {
-                                    TransferError::Other(e.to_string())
-                                };
+                                let classification = error::resolve_transfer_failure(
+                                    &connection,
+                                    &e,
+                                    Duration::from_millis(
+                                        crate::transport().connection_closed_check_timeout_ms,
+                                    ),
+                                )
+                                .await;
                                 observer_clone.on_transfer_failed(transfer_id, &classification);
 
                                 {
@@ -443,8 +414,9 @@ impl PendingTransfer {
                     let _ = staging.cleanup();
                     let _ = self.send_stream.write_u8(0).await;
                     let _ = self.send_stream.finish();
-                    self.connection.close(0u32.into(), b"DiskFull");
-                    anyhow::bail!("No available space for the transfer");
+                    self.connection
+                        .close(TransferError::DiskFull.to_code().into(), b"DiskFull");
+                    return Err(TransferError::DiskFull.into());
                 }
 
                 self.send_stream.write_u8(1).await?;
