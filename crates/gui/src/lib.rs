@@ -22,6 +22,7 @@ pub use views::run_gui;
 pub fn run() -> anyhow::Result<()> {
     println!("Launching Tensou GUI...");
     let config = Config::load_or_create();
+    tensou_core::init_transport(config.transport_config.clone());
     let device_uuid = config.device_uuid.clone();
 
     // For detecting devices
