@@ -1,10 +1,10 @@
 use async_trait::async_trait;
+use tensou_core::net::ReceiverDaemon;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use tensou_core::config::Config;
-use tensou_core::net::ReceiverDaemon;
 use tensou_core::net::SendType;
 use tensou_core::net::Sender;
 use tensou_core::protocol::SenderInfo;
