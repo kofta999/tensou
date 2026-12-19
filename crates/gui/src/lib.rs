@@ -10,8 +10,11 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
 };
-use tensou_core::{discovery::{self}, net::ReceiverDaemon};
 use tensou_core::{config::Config, discovery::DiscoveryEvent};
+use tensou_core::{
+    discovery::{self},
+    net::ReceiverDaemon,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 pub use views::run_gui;
