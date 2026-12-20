@@ -104,8 +104,8 @@ pub enum Commands {
     /// Listen for incoming file transfers
     Receive {
         /// Force the server to bind to a specific port
-        #[arg(short, long, default_value_t = SERVER_PORT)]
-        port: u16,
+        #[arg(short, long)]
+        port: Option<u16>,
 
         /// Override the default save location
         #[arg(short, long)]

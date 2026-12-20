@@ -16,7 +16,7 @@ fn config_load_does_not_initialize_transport_before_overrides() {
         std::env::set_var("APPDATA", dir.path());
     }
 
-    let mut config = Config::load_or_create();
+    let mut config = Config::load_or_create().expect("failed to load default config");
     let config_path = Config::config_path().expect("config path should resolve");
     assert!(
         config_path.starts_with(dir.path()),

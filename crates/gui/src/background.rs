@@ -300,6 +300,13 @@ pub fn spawn_transfers(
                             }
                             active_dirty = true;
                         }
+                        GuiEvent::ReceiverError(message) => {
+                            show_toast(
+                                main_window_weak_transfers.clone(),
+                                message,
+                                ToastType::Error,
+                            );
+                        }
                     }
                 }
                 _ = interval.tick() => {
@@ -448,7 +455,7 @@ pub fn rc_model_from_vec<T: Clone + 'static>(v: Vec<T>) -> slint::ModelRc<T> {
     slint::ModelRc::new(vec_model)
 }
 
-fn show_toast(ui_weak: Weak<MainWindow>, message: String, toast_type: ToastType) {
+pub(crate) fn show_toast(ui_weak: Weak<MainWindow>, message: String, toast_type: ToastType) {
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         let toast = ui.global::<ToastData>();
         toast.set_message(message.into());

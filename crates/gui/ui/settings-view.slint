@@ -217,20 +217,37 @@ export component SettingsView inherits Rectangle {
                             background: Theme.surface-hover;
                         }
 
-                        HorizontalLayout {
-                            alignment: space-between;
+                        VerticalLayout {
+                            spacing: 6px;
                             Text {
                                 text: "Listening Network Port";
                                 color: Theme.text-primary;
                                 font-size: 13px;
                                 font-weight: 600;
                             }
-
                             Text {
-                                text: AppData.listen_port;
-                                color: Theme.secondary;
-                                font-weight: 800;
-                                font-size: 13px;
+                                text: "UDP port to listen on. Applying restarts the receiver.";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Input {
+                                    horizontal-stretch: 1;
+                                    text <=> AppData.listen_port;
+                                    placeholder: "6967";
+                                    accepted(text) => {
+                                        Logic.update_listen_port(text);
+                                    }
+                                }
+                                ZenButton {
+                                    text: "Apply";
+                                    height: 36px;
+                                    width: 80px;
+                                    clicked => {
+                                        Logic.update_listen_port(AppData.listen_port);
+                                    }
+                                }
                             }
                         }
                     }

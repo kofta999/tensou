@@ -75,7 +75,7 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
         }
     }
 
-    let mut config = Config::load_or_create();
+    let mut config = Config::load_or_create()?;
     let mut sender_display_name = config.display_name.clone();
 
     options.apply_transport(&mut config);

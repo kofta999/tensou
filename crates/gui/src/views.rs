@@ -1,6 +1,6 @@
 use crate::{
     background, callbacks,
-    state::{ConsentRegistry, GuiDevice, GuiEvent, GuiTransfer},
+    state::{ConfigChange, ConsentRegistry, GuiDevice, GuiEvent, GuiTransfer},
 };
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -16,7 +16,7 @@ pub fn run_gui(
     event_rx: mpsc::UnboundedReceiver<GuiEvent>,
     consent_registry: Arc<ConsentRegistry>,
     config: Arc<Mutex<Config>>,
-    reload_tx: mpsc::Sender<()>,
+    control_tx: mpsc::Sender<ConfigChange>,
 ) -> anyhow::Result<()> {
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -42,7 +42,7 @@ pub fn run_gui(
         };
         app_data.set_transfer_mode(mode_val);
         app_data.set_auto_accept(cfg.auto_accept);
-        app_data.set_listen_port(cfg.listen_port as i32);
+        app_data.set_listen_port(cfg.listen_port.to_string().into());
     }
 
     let local_transfers = Arc::new(std::sync::Mutex::new(Vec::<GuiTransfer>::new()));
@@ -66,7 +66,7 @@ pub fn run_gui(
         config,
         local_transfers.clone(),
         local_completed_transfers.clone(),
-        reload_tx,
+        control_tx,
     );
 
     let local_devices = Arc::new(std::sync::Mutex::new(Vec::<GuiDevice>::new()));

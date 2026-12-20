@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub struct ReceiveOptions {
-    pub port: u16,
+    pub port: Option<u16>,
     pub output_path: Option<PathBuf>,
     pub mode: Option<TransferMode>,
     pub auto_accept: bool,
@@ -162,8 +162,13 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         cancel_clone.cancel();
     });
 
-    let mut config = Config::load_or_create();
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), options.port);
+    let mut config = Config::load_or_create()?;
+
+    if let Some(port) = options.port {
+        config.listen_port = port;
+    }
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), config.listen_port);
     options.apply_transport(&mut config);
 
     if let Some(path) = options.output_path {
@@ -175,6 +180,9 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         config.transfer_mode = m;
     }
 
+    // CLI auto-accept must be opted into per invocation, even if config enables it.
+    config.auto_accept = options.auto_accept;
+
     if let Some(name) = options.transfer.name {
         config.display_name = name;
     }
@@ -182,22 +190,22 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
     tensou_core::init_transport(config.transport_config.clone());
 
     let target_path = config.target_dir.clone();
-    let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config)))?;
+    let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config.clone())))?;
 
     let observer = CliReceiveTransfer::new();
     let files_completed = observer.files_completed.clone();
     let start = observer.start;
 
     greet::receiver::setup(
-        options.auto_accept,
+        config.auto_accept,
         &target_path.to_string_lossy(),
         daemon.local_addr()?.port(),
     );
 
     tracing::info!(
-        port = options.port,
+        port = config.listen_port,
         target_dir = ?target_path,
-        auto_accept = options.auto_accept,
+        auto_accept = config.auto_accept,
         "Receiver started"
     );
 
@@ -206,7 +214,7 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
     daemon
         .run(
             Arc::new(CliConsent {
-                auto_accept: options.auto_accept,
+                auto_accept: config.auto_accept,
             }),
             Arc::new(observer),
             cancel_token,

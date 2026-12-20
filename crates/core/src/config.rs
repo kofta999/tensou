@@ -5,6 +5,7 @@ use crate::{
     SMALL_FILE_THRESHOLD, SMALL_FILES_CHANNEL_CAPACITY, SMALL_FILES_MAX_CONCURRENT_READS,
     SMALL_FILES_NETWORK_BUFFER_SIZE, protocol::TransferMode,
 };
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -142,23 +143,27 @@ impl Config {
     }
 
     /// Load config from disk, or create and save defaults if it doesn't exist
-    pub fn load_or_create() -> Self {
-        if let Some(path) = Self::config_path()
-            && path.exists()
-            && let Ok(content) = std::fs::read_to_string(&path)
-        {
-            match toml::from_str::<Config>(&content) {
-                Ok(config) => {
-                    return config;
+    pub fn load_or_create() -> anyhow::Result<Self> {
+        let Some(path) = Self::config_path() else {
+            return Ok(Self::default());
+        };
+
+        match std::fs::read_to_string(&path) {
+            Ok(content) => toml::from_str::<Config>(&content)
+                .with_context(|| format!("Failed to parse config at {}", path.display())),
+
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let default_config = Config::default();
+                if let Err(e) = default_config.save() {
+                    tracing::warn!("Failed to save default config to {}: {e}", path.display());
                 }
-                Err(e) => tracing::error!("Config parsing error: {e}"),
+                Ok(default_config)
+            }
+
+            Err(e) => {
+                Err(e).with_context(|| format!("Failed to read config at {}", path.display()))
             }
         }
-
-        // Fallback to default, write it to disk
-        let default_config = Config::default();
-        let _ = default_config.save();
-        default_config
     }
 
     /// Serialize and write config back to disk

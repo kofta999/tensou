@@ -115,6 +115,11 @@ pub struct GuiTransfer {
     pub peer_addr: SocketAddr,
 }
 
+pub enum ConfigChange {
+    ReloadDiscovery,
+    RestartReceiver,
+}
+
 pub enum GuiEvent {
     TransferStarted {
         transfer_id: String,
@@ -164,6 +169,7 @@ pub enum GuiEvent {
     TransferResuming {
         transfer_id: String,
     },
+    ReceiverError(String),
 }
 
 pub struct GuiTransferObserver {

@@ -1,10 +1,13 @@
 use crate::GuiTransfer;
+use crate::background::show_toast;
+use crate::state::ConfigChange;
 use crate::state::ConsentRegistry;
 use crate::state::GuiEvent;
 use crate::state::TransferStatus;
 use crate::views::AppData;
 use crate::views::Logic;
 use crate::views::MainWindow;
+use crate::views::ToastType;
 use slint::ComponentHandle;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -26,7 +29,7 @@ pub fn setup(
     config: Arc<Mutex<Config>>,
     local_transfers: Arc<Mutex<Vec<GuiTransfer>>>,
     local_completed_transfers: Arc<Mutex<Vec<GuiTransfer>>>,
-    reload_tx: mpsc::Sender<()>,
+    control_tx: mpsc::Sender<ConfigChange>,
 ) {
     let direct_ip = Arc::new(std::sync::Mutex::new(String::new()));
 
@@ -131,12 +134,78 @@ pub fn setup(
     // Update Display Name
     main_window.global::<Logic>().on_update_display_name({
         let config = config.clone();
-        let reload_tx = reload_tx.clone();
+        let control_tx = control_tx.clone();
         move |name| {
             let mut cfg = config.lock().unwrap();
             cfg.display_name = name.to_string();
             let _ = cfg.save();
-            let _ = reload_tx.try_send(());
+            let _ = control_tx.try_send(ConfigChange::ReloadDiscovery);
+        }
+    });
+
+    // Update Listening Port
+    main_window.global::<Logic>().on_update_listen_port({
+        let config = config.clone();
+        let control_tx = control_tx.clone();
+        let main_window_weak = main_window.as_weak();
+        move |port_text| {
+            let port = match port_text.trim().parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => {
+                    let current = config.lock().unwrap().listen_port;
+                    if let Some(ui) = main_window_weak.upgrade() {
+                        ui.global::<AppData>()
+                            .set_listen_port(current.to_string().into());
+                    }
+                    show_toast(
+                        main_window_weak.clone(),
+                        "Invalid port. Use a number between 1 and 65535.".to_string(),
+                        ToastType::Error,
+                    );
+                    return;
+                }
+            };
+
+            let (changed, save_result) = {
+                let mut cfg = config.lock().unwrap();
+                let previous = cfg.listen_port;
+                let changed = previous != port;
+                cfg.listen_port = port;
+                let result = cfg.save();
+                if result.is_err() {
+                    cfg.listen_port = previous;
+                }
+                (changed, result)
+            };
+
+            if let Err(e) = save_result {
+                tracing::error!("Failed to save config: {e}");
+                let current = config.lock().unwrap().listen_port;
+                if let Some(ui) = main_window_weak.upgrade() {
+                    ui.global::<AppData>()
+                        .set_listen_port(current.to_string().into());
+                }
+                show_toast(
+                    main_window_weak.clone(),
+                    format!("Failed to save config: {e}"),
+                    ToastType::Error,
+                );
+                return;
+            }
+
+            if let Some(ui) = main_window_weak.upgrade() {
+                ui.global::<AppData>()
+                    .set_listen_port(port.to_string().into());
+            }
+
+            if changed {
+                let _ = control_tx.try_send(ConfigChange::RestartReceiver);
+                show_toast(
+                    main_window_weak.clone(),
+                    format!("Restarting receiver on UDP port {port}..."),
+                    ToastType::Info,
+                );
+            }
         }
     });
 
