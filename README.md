@@ -10,25 +10,25 @@ Tensou is a modern peer-to-peer file transfer utility designed for high-performa
 
 ## Key Features
 
-* **QUIC-Based Transport:** Utilizes UDP-based multiplexed connections to eliminate head-of-line blocking and optimize throughput on local networks.
-* **mDNS Discovery:** Automatically scans and detects active Tensou devices on the local subnet without requiring manual IP entry.
-* **File-Level Differential Sync:** Sync mode skips transmission for files that already exist at the destination with matching sizes and modified timestamps.
-* **Resume Support:** Automatically saves state using bit-vector tracking, allowing paused or interrupted transfers to resume exactly where they left off.
-* **Dual Interface:** Comes with a desktop graphical user interface built on Slint and a terminal command-line interface.
+- **QUIC-Based Transport:** Utilizes UDP-based multiplexed connections to eliminate head-of-line blocking and optimize throughput on local networks.
+- **mDNS Discovery:** Automatically scans and detects active Tensou devices on the local subnet without requiring manual IP entry.
+- **File-Level Differential Sync:** Sync mode skips transmission for files that already exist at the destination with matching sizes and modified timestamps.
+- **Resume Support:** Automatically saves state using bit-vector tracking, allowing paused or interrupted transfers to resume exactly where they left off.
+- **Dual Interface:** Comes with a desktop graphical user interface built on Slint and a terminal command-line interface.
 
 ---
 
 ## Comparison with Other Tools
 
-| Feature | Tensou | LocalSend | Dukto | Magic Wormhole |
-| :--- | :---: | :---: | :---: | :---: |
-| **Transport Protocol** | QUIC (UDP) | HTTP/HTTPS (TCP) | Custom TCP | Custom TCP / Relay |
-| **Encryption** | ✅ (TLS 1.3) | ✅ (TLS 1.2/1.3) | None | ✅ (PAKE Symmetric) |
-| **Resume Support** | ✅ (Bit-vector) | None | None | None |
-| **Differential Sync** | ✅ (Size and mtime) | None | None | None |
-| **Automatic Discovery** | ✅ (mDNS) | ✅ (mDNS) | ✅ (UDP Broadcast) | None (needs relay) |
-| **Resource Overhead** | Low (Native Rust) | Medium (Flutter/Dart) | Low (C++ / Qt) | Low (Python/Go/Rust) |
-| **Offline Operation** | ✅ (Local Only) | ✅ (Local Only) | ✅ (Local Only) | None (needs internet) |
+| Feature                 |       Tensou        |       LocalSend       |       Dukto        |
+| :---------------------- | :-----------------: | :-------------------: | :----------------: |
+| **Transport Protocol**  |     QUIC (UDP)      |   HTTP/HTTPS (TCP)    |     Custom TCP     |
+| **Encryption**          |    ✅ (TLS 1.3)     |   ✅ (TLS 1.2/1.3)    |        None        |
+| **Resume Support**      |   ✅ (Bit-vector)   |         None          |        None        |
+| **Differential Sync**   | ✅ (Size and mtime) |         None          |        None        |
+| **Automatic Discovery** |      ✅ (mDNS)      |       ✅ (mDNS)       | ✅ (UDP Broadcast) |
+| **Resource Overhead**   |  Low (Native Rust)  | Medium (Flutter/Dart) |   Low (C++ / Qt)   |
+| **Offline Operation**   |   ✅ (Local Only)   |    ✅ (Local Only)    |  ✅ (Local Only)   |
 
 ---
 
@@ -51,11 +51,11 @@ sequenceDiagram
     S->>R: Send Handshake Request (Manifest & Host Info)
     Note over R: Prompt user for consent
     R-->>S: Send Consent Byte (Accept / Reject)
-    
+
     Note over S,R: State Synchronization Phase
     R->>R: Parse Manifest & Check Local Files (Size & mtime)
     R-->>S: Send Remote States (Bit-vectors of completed chunks)
-    
+
     Note over S,R: Chunk Streaming Phase
     S->>S: Flatten tasks (Filter out already completed chunks)
     S->>R: Send remaining chunk count
@@ -64,7 +64,7 @@ sequenceDiagram
         S->>R: Stream Chunk Header & Encrypted Data Block
         R->>R: Verify Hash & Write to Temporary Staging (.part)
     end
-    
+
     Note over S,R: Finalization Phase
     R->>R: Move files from staging to destination
     R->>R: Restore original modified timestamps
@@ -149,16 +149,3 @@ tensou receive --output /path/to/save/directory
 # Listen on a custom port
 tensou receive --port 8080
 ```
-
----
-
-## Roadmap
-
-- [ ] Fix edge-case race conditions during rapid pause and resume events
-- [ ] Fix aborted connections being incorrectly classified as general errors rather than connection suspensions
-- [ ] Resolve deadlocks occurring when synchronization completes immediately at the start of a transfer
-- [ ] Optimize chunk disk writing throughput by tuning system buffer flushing
-- [ ] Add option for deletion propagation in Sync mode (removing files at the destination that no longer exist at the source)
-- [ ] Implement parallel file scanning on the sender side during manifest generation
-- [ ] Build and package binaries for macOS and Windows
-- [ ] Develop an Android client to enable mobile-to-desktop and mobile-to-mobile transfers
