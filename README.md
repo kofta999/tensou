@@ -1,12 +1,14 @@
 <div align="center">
   <img src="assets/icon.png" alt="Tensou Logo" width="128" height="128" />
   <h1>Tensou</h1>
-  <p>A fast, secure, and lightweight peer-to-peer file transfer utility built with QUIC and Slint</p>
+  <p>A fast and lightweight peer-to-peer file transfer utility for local networks, built with QUIC and Slint</p>
 </div>
 
 ---
 
-Tensou is a modern peer-to-peer file transfer utility designed for high-performance data migration over local networks. By leveraging the QUIC transport protocol, Tensou achieves near-line-rate speeds with low overhead, secure TLS 1.3 encryption, and robust recovery mechanisms. It offers both a graphical user interface and a developer-friendly command-line interface.
+Tensou is a modern peer-to-peer file transfer utility designed for high-performance data migration over local networks. By leveraging the QUIC transport protocol, Tensou achieves near-line-rate speeds with low overhead, TLS 1.3 encryption, and robust recovery mechanisms. It offers both a graphical user interface and a developer-friendly command-line interface.
+
+> **Security note:** Tensou is designed for trusted local networks, similar to Dukto. Although QUIC encrypts traffic in transit, Tensou does not currently authenticate peers or verify TLS certificates. Do not use it on untrusted or shared networks for sensitive data.
 
 ## Key Features
 
@@ -23,7 +25,7 @@ Tensou is a modern peer-to-peer file transfer utility designed for high-performa
 | Feature                 |       Tensou        |       LocalSend       |       Dukto        |
 | :---------------------- | :-----------------: | :-------------------: | :----------------: |
 | **Transport Protocol**  |     QUIC (UDP)      |   HTTP/HTTPS (TCP)    |     Custom TCP     |
-| **Encryption**          |    ✅ (TLS 1.3)     |   ✅ (TLS 1.2/1.3)    |        None        |
+| **Encryption**          | ✅ (TLS 1.3, unauth) |   ✅ (TLS 1.2/1.3)    |        None        |
 | **Resume Support**      |   ✅ (Bit-vector)   |         None          |        None        |
 | **Differential Sync**   | ✅ (Size and mtime) |         None          |        None        |
 | **Automatic Discovery** |      ✅ (mDNS)      |       ✅ (mDNS)       | ✅ (UDP Broadcast) |
@@ -87,11 +89,13 @@ sequenceDiagram
 
 ### Pre-built Binaries (Recommended)
 
-You can download pre-built installers and standalone binaries for Linux (AppImage) and Windows (NSIS installer or standalone executable) directly from the [Releases](https://github.com/kofta999/tensou/releases) page.
+You can download pre-built installers and standalone binaries for Linux x86_64 (AppImage or standalone binary) and Windows x86_64 (NSIS installer or standalone executable) directly from the [Releases](https://github.com/kofta999/tensou/releases) page.
+
+macOS is not officially supported or tested yet. If an AppImage fails to launch on an older Linux distribution, try the standalone binary or build from source.
 
 ### From Source
 
-Ensure you have Rust and Cargo installed (Rust 1.75 or later is required).
+Ensure you have Rust and Cargo installed (Rust 1.85 or later is required, because the workspace uses the 2024 edition).
 
 ```bash
 # Clone the repository
@@ -102,7 +106,16 @@ cd tensou
 cargo build --release
 ```
 
-The compiled binaries will be available in `target/release/`.
+The compiled binaries will be available in `target/release/` (`tensou` on Linux, `tensou.exe` on Windows).
+
+---
+
+## Network Requirements
+
+- Tensou transfers files over **QUIC on UDP port 6967** by default.
+- Device discovery uses **mDNS/Bonjour multicast** on the local network.
+- On first run, allow Tensou through your operating system firewall (Windows Defender Firewall may prompt you).
+- If devices cannot discover each other (for example on guest Wi-Fi or networks that block multicast), use a direct IP connection (`--ip` on the CLI, or the direct IP option in the GUI).
 
 ---
 
@@ -149,3 +162,9 @@ tensou receive --output /path/to/save/directory
 # Listen on a custom port
 tensou receive --port 8080
 ```
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
