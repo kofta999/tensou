@@ -6,6 +6,7 @@ edition = "2024"
 authors = ["kofta999"]
 description = "A fast and secure file transfer tool."
 homepage = "https://github.com/kofta999/tensou"
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0.102"
@@ -45,6 +46,7 @@ edition.workspace = true
 authors.workspace = true
 description.workspace = true
 homepage.workspace = true
+license.workspace = true
 build = "build.rs"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
