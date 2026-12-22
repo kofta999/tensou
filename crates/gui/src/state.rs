@@ -5,7 +5,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tensou_core::discovery::DiscoveredDevice;
-use tensou_core::protocol::{SenderInfo, TransferConsentHandler, TransferError, TransferObserver};
+use tensou_core::protocol::{
+    SenderInfo, TransferConsentHandler, TransferError, TransferObserver, TransferState,
+};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -168,12 +170,9 @@ pub enum GuiEvent {
     FileCompleted {
         transfer_id: String,
     },
-    TransferFinished {
+    TransferOutcome {
         transfer_id: String,
-    },
-    TransferFailed {
-        transfer_id: String,
-        error: TransferError,
+        state: TransferState,
     },
     IncomingConsentRequest {
         transfer_id: String,
@@ -194,9 +193,6 @@ pub enum GuiEvent {
         transfer_id: String,
     },
     TransferPausing {
-        transfer_id: String,
-    },
-    TransferPaused {
         transfer_id: String,
     },
     TransferResuming {
@@ -258,22 +254,10 @@ impl TransferObserver for GuiTransferObserver {
         });
     }
 
-    fn on_transfer_complete(&self, transfer_id: Uuid) {
-        let _ = self.tx.send(GuiEvent::TransferFinished {
+    fn on_transfer_finished(&self, transfer_id: Uuid, state: TransferState) {
+        let _ = self.tx.send(GuiEvent::TransferOutcome {
             transfer_id: transfer_id.to_string(),
-        });
-    }
-
-    fn on_transfer_paused(&self, transfer_id: Uuid) {
-        let _ = self.tx.send(GuiEvent::TransferPaused {
-            transfer_id: transfer_id.to_string(),
-        });
-    }
-
-    fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
-        let _ = self.tx.send(GuiEvent::TransferFailed {
-            transfer_id: transfer_id.to_string(),
-            error: error.clone(),
+            state,
         });
     }
 

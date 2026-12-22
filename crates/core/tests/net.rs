@@ -61,16 +61,8 @@ struct SignalObserver {
     done_tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
 }
 impl TransferObserver for SignalObserver {
-    fn on_transfer_complete(&self, _transfer_id: Uuid) {
-        let _ = self.done_tx.send(TransferState::Completed);
-    }
-
-    fn on_transfer_paused(&self, _transfer_id: Uuid) {
-        let _ = self.done_tx.send(TransferState::Paused);
-    }
-
-    fn on_transfer_failed(&self, _transfer_id: Uuid, error: &tensou_core::protocol::TransferError) {
-        let _ = self.done_tx.send(TransferState::Errored(error.clone()));
+    fn on_transfer_finished(&self, _transfer_id: Uuid, state: TransferState) {
+        let _ = self.done_tx.send(state);
     }
 }
 
@@ -122,8 +114,6 @@ async fn spawn_daemon(
 /// Verifies a successful, byte-perfect single file transfer over the loopback network.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_full_network_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("source.bin");
@@ -166,8 +156,6 @@ async fn test_full_network_transfer() -> anyhow::Result<()> {
 /// Verifies unique file name generation when a naming collision occurs at the receiver destination.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_unique_naming_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path_1 = source_dir.path().join("source.bin");
@@ -237,8 +225,6 @@ async fn test_unique_naming_transfer() -> anyhow::Result<()> {
 /// Verifies that a transfer is rejected properly by the receiver consent handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_transfer_rejected() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("file.bin");
@@ -272,8 +258,6 @@ async fn test_transfer_rejected() -> anyhow::Result<()> {
 /// Verifies a complete directory transfer containing nested subdirectories and files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_directory_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -327,8 +311,6 @@ async fn test_directory_transfer() -> anyhow::Result<()> {
 /// Verifies that sender-side cancellation mid-transfer keeps partial staging files intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_sender_cancel_leaves_partial_files() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("big.bin");
@@ -381,8 +363,6 @@ async fn test_sender_cancel_leaves_partial_files() -> anyhow::Result<()> {
 /// Verifies that receiver-side cancellation mid-transfer keeps partial staging files intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("big.bin");
@@ -404,7 +384,7 @@ async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
         fn on_chunk_transferred(&self, _id: Uuid, _bytes: u64) {
             self.cancel.cancel();
         }
-        fn on_transfer_failed(&self, _id: Uuid, _err: &tensou_core::protocol::TransferError) {
+        fn on_transfer_finished(&self, _transfer_id: Uuid, _state: TransferState) {
             let _ = self.done_tx.send(());
         }
     }
@@ -451,8 +431,6 @@ async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
 /// Measures the performance of transferring many small files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_many_small_files_performance() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_folder = source_dir.path().join("small_files");
@@ -524,7 +502,6 @@ async fn test_many_small_files_performance() -> anyhow::Result<()> {
 /// by the auto-reconnect logic and the file completes successfully.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_reconnect_resumes_after_connection_drop() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("drop_source.bin");
@@ -591,8 +568,6 @@ async fn test_reconnect_resumes_after_connection_drop() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_small_files_mtime_and_integrity() -> anyhow::Result<()> {
     use std::time::{Duration, SystemTime};
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
@@ -665,8 +640,6 @@ async fn test_small_files_mtime_and_integrity() -> anyhow::Result<()> {
 /// not Vec position, when small files precede large files in the manifest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -731,8 +704,6 @@ async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()>
 /// file with the same name must not silently corrupt a new transfer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -788,8 +759,6 @@ async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_immediate_sync_completion_no_deadlock() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -844,19 +813,17 @@ async fn test_immediate_sync_completion_no_deadlock() -> anyhow::Result<()> {
 async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Result<()> {
     use tensou_core::protocol::TransferError;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("abort.bin");
     std::fs::write(&source_path, vec![0x77u8; 24 * 1024 * 1024])?;
 
     struct FailureCaptureObserver {
-        tx: tokio::sync::mpsc::UnboundedSender<TransferError>,
+        tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
     }
     impl TransferObserver for FailureCaptureObserver {
-        fn on_transfer_failed(&self, _id: Uuid, error: &TransferError) {
-            let _ = self.tx.send(error.clone());
+        fn on_transfer_finished(&self, _transfer_id: Uuid, state: TransferState) {
+            let _ = self.tx.send(state);
         }
     }
 
@@ -909,7 +876,7 @@ async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Resu
 
     assert_eq!(
         err,
-        TransferError::ConnectionLoss,
+        TransferState::Errored(TransferError::ConnectionLoss),
         "Aborted connection should be classified as ConnectionLoss, got: {:?}",
         err
     );
@@ -920,8 +887,6 @@ async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Resu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("pause_resume.bin");
@@ -995,8 +960,6 @@ async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64, Ordering};
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
@@ -1125,8 +1088,6 @@ async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
 async fn test_pause_during_small_file_stream_is_connection_loss() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let job_dir = source_dir.path().join("small_pause");
@@ -1203,8 +1164,6 @@ async fn test_pause_during_small_file_stream_is_connection_loss() -> anyhow::Res
 /// Run with: `cargo test -p tensou-core --test net perf_small_files -- --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_small_files() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let num_files: usize = std::env::var("TENSOU_PERF_FILES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1418,8 +1377,6 @@ fn create_tiny_fixture(
 /// no-op-observer `perf_small_files` run to convict or exonerate the observer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let num_files: usize = std::env::var("TENSOU_PERF_FILES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1521,8 +1478,6 @@ async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
 /// over loopback must arrive byte-perfect with `.tensou` cleaned up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_mixed_overlap_byte_perfect() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let job_dir = source_dir.path().join("mixed_job");
@@ -1592,8 +1547,6 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tensou_core::SMALL_FILE_THRESHOLD;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let job_dir = source_dir.path().join("slow_small_job");
@@ -1624,14 +1577,8 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
                 self.large_before_all_small.store(true, Ordering::Relaxed);
             }
         }
-        fn on_transfer_complete(&self, _id: Uuid) {
-            let _ = self.done_tx.send(TransferState::Completed);
-        }
-        fn on_transfer_paused(&self, _id: Uuid) {
-            let _ = self.done_tx.send(TransferState::Paused);
-        }
-        fn on_transfer_failed(&self, _id: Uuid, error: &tensou_core::protocol::TransferError) {
-            let _ = self.done_tx.send(TransferState::Errored(error.clone()));
+        fn on_transfer_finished(&self, _transfer_id: Uuid, state: TransferState) {
+            let _ = self.done_tx.send(state);
         }
     }
 
@@ -1687,8 +1634,6 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_overlap_reconnect_mid_transfer_resumes_byte_perfect() -> anyhow::Result<()> {
     use tensou_core::SMALL_FILE_THRESHOLD;
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;

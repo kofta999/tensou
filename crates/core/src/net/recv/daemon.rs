@@ -51,18 +51,6 @@ impl ConsentRegistry {
     }
 }
 
-fn notify_transfer_outcome(
-    observer: &Arc<dyn TransferObserver>,
-    transfer_id: Uuid,
-    state: TransferState,
-) {
-    match state {
-        TransferState::Completed => observer.on_transfer_complete(transfer_id),
-        TransferState::Paused => observer.on_transfer_paused(transfer_id),
-        TransferState::Errored(error) => observer.on_transfer_failed(transfer_id, &error),
-    }
-}
-
 impl ReceiverDaemon {
     pub fn new(bind_addr: SocketAddr, config: Arc<Mutex<Config>>) -> anyhow::Result<Self> {
         Self::new_with_discovery(bind_addr, config, true)
@@ -231,14 +219,14 @@ impl ReceiverDaemon {
             _ = user_cancel_token.cancelled() => {
                 let state = TransferState::Errored(TransferError::Cancelled);
                 connection.close(state.to_code().into(), b"");
-                notify_transfer_outcome(observer, transfer_id, state);
+                observer.on_transfer_finished(transfer_id, state);
                 false
             }
 
             res = receiver.process_chunks(work_cancel_token.clone(), observer) => {
                 match res {
                     Ok(_) => {
-                        notify_transfer_outcome(observer, transfer_id, TransferState::Completed);
+                        observer.on_transfer_finished(transfer_id, TransferState::Completed);
                         true
                     }
                     Err(e) => {
@@ -247,7 +235,7 @@ impl ReceiverDaemon {
                             connection,
                             &e,
                             Duration::from_millis(crate::transport().connection_closed_check_timeout_ms)).await;
-                        notify_transfer_outcome(observer, transfer_id, state);
+                        observer.on_transfer_finished(transfer_id, state);
                         false
                     }
                 }
@@ -334,7 +322,7 @@ impl ReceiverDaemon {
                         }
                     }
                     Ok(AcceptResult::Text) => {
-                        observer_clone.on_transfer_complete(transfer_id);
+                        observer_clone.on_transfer_finished(transfer_id, TransferState::Completed);
                         let _ = connection.closed().await;
                         consented_transfers.remove(transfer_id);
                     }
@@ -347,7 +335,7 @@ impl ReceiverDaemon {
                             ),
                         )
                         .await;
-                        notify_transfer_outcome(&observer_clone, transfer_id, state);
+                        observer_clone.on_transfer_finished(transfer_id, state);
                         consented_transfers.remove(transfer_id);
                     }
                 }

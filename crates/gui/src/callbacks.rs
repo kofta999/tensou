@@ -446,9 +446,9 @@ pub fn setup(
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 transfer.cancel_token.cancel();
 
-                let _ = event_clone.send(GuiEvent::TransferFailed {
+                let _ = event_clone.send(GuiEvent::TransferOutcome {
                     transfer_id: transfer_id.to_string(),
-                    error: TransferError::Cancelled,
+                    state: TransferState::Errored(TransferError::Cancelled),
                 });
 
                 if is_paused {
@@ -486,9 +486,6 @@ pub fn setup(
             tracing::info!("Pause clicked for transfer: {}", transfer_id,);
             let mut transfers = local_transfers.lock().unwrap();
             if let Some(transfer) = transfers.iter_mut().find(|t| transfer_id == t.id) {
-                // The sender task sends TransferPaused once in-flight chunks have
-                // finished; until then keep the transfer in the Pausing state so
-                // the UI does not offer Resume while progress is still moving.
                 transfer.status = TransferStatus::Pausing;
                 let _ = event_pause_tx.send(GuiEvent::TransferPausing {
                     transfer_id: transfer_id.to_string(),
@@ -573,64 +570,6 @@ pub fn setup(
             });
         }
     });
-
-    /*
-    // Device Send Dropped File
-    main_window.global::<Logic>().on_device_send_dropped_file({
-        let event_tx = event_tx.clone();
-        move |dev, data_transfer| {
-            if let Ok(text) = data_transfer.plain_text() {
-                let mut paths = Vec::new();
-                for line in text.lines() {
-                    let line = line.trim();
-                    if let Some(path_str) = line.strip_prefix("file://") {
-                        if let Ok(decoded) = urlencoding::decode(path_str) {
-                            paths.push(PathBuf::from(decoded.into_owned()));
-                        }
-                    } else if !line.is_empty() {
-                        paths.push(PathBuf::from(line));
-                    }
-                }
-                if !paths.is_empty() {
-                    let target_addr = SocketAddr::new(dev.ip.parse().unwrap(), dev.port as u16);
-                    send_file_background(event_tx.clone(), target_addr, paths);
-                }
-            }
-        }
-    });
-
-    // Direct Send Dropped File
-    main_window.global::<Logic>().on_direct_send_dropped_file({
-        let event_tx = event_tx.clone();
-        move |ip_str, data_transfer| {
-            if let Ok(text) = data_transfer.plain_text() {
-                let mut paths = Vec::new();
-                for line in text.lines() {
-                    let line = line.trim();
-                    if let Some(path_str) = line.strip_prefix("file://") {
-                        if let Ok(decoded) = urlencoding::decode(path_str) {
-                            paths.push(PathBuf::from(decoded.into_owned()));
-                        }
-                    } else if !line.is_empty() {
-                        paths.push(PathBuf::from(line));
-                    }
-                }
-                if !paths.is_empty() {
-                    let ip_str = ip_str.to_string();
-                    let target_addr: Result<SocketAddr, _> = if ip_str.contains(':') {
-                        ip_str.parse()
-                    } else {
-                        format!("{}:{}", ip_str, SERVER_PORT).parse()
-                    };
-
-                    if let Ok(target_addr) = target_addr {
-                        send_file_background(event_tx.clone(), target_addr, paths);
-                    }
-                }
-            }
-        }
-    });
-    */
 
     // Send Text to Device
     main_window.global::<Logic>().on_send_text_to_device({
@@ -803,27 +742,17 @@ fn send_file_background(
                 });
 
                 match client.process_chunks(observer, is_paused).await {
-                    Ok(TransferState::Completed) => {
-                        let _ = tx_clone.send(GuiEvent::TransferFinished {
+                    Ok(state) => {
+                        let _ = tx_clone.send(GuiEvent::TransferOutcome {
                             transfer_id: transfer_id.to_string(),
-                        });
-                    }
-                    Ok(TransferState::Paused) => {
-                        let _ = tx_clone.send(GuiEvent::TransferPaused {
-                            transfer_id: transfer_id.to_string(),
-                        });
-                    }
-                    Ok(TransferState::Errored(error)) => {
-                        let _ = tx_clone.send(GuiEvent::TransferFailed {
-                            transfer_id: transfer_id.to_string(),
-                            error,
+                            state,
                         });
                     }
                     Err(e) => {
                         let error = net::classify_transfer_error(&e);
-                        let _ = tx_clone.send(GuiEvent::TransferFailed {
+                        let _ = tx_clone.send(GuiEvent::TransferOutcome {
                             transfer_id: transfer_id.to_string(),
-                            error,
+                            state: TransferState::Errored(error),
                         });
                     }
                 }

@@ -16,10 +16,11 @@ use std::{
     },
     time::Instant,
 };
+use tensou_core::protocol::TransferState;
 use tensou_core::{
     config::Config,
     net::ReceiverDaemon,
-    protocol::{SenderInfo, TransferConsentHandler, TransferError, TransferMode, TransferObserver},
+    protocol::{SenderInfo, TransferConsentHandler, TransferMode, TransferObserver},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -120,24 +121,13 @@ impl TransferObserver for CliReceiveTransfer {
         }
     }
 
-    fn on_transfer_complete(&self, transfer_id: Uuid) {
+    fn on_transfer_finished(&self, transfer_id: Uuid, state: TransferState) {
         if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
-            // finish_and_clear removes the bar entirely so it doesn't linger
-            // and look like a duplicate bar next to the next transfer.
             entry.pb.finish_and_clear();
-        }
-    }
 
-    fn on_transfer_paused(&self, transfer_id: Uuid) {
-        if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
-            entry.pb.finish_and_clear();
-        }
-    }
-
-    fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
-        if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
-            entry.pb.finish_and_clear();
-            anstream::println!("{}", style_text(RED, format!("Failed: {}", error)));
+            if let TransferState::Errored(error) = state {
+                anstream::println!("{}", style_text(RED, format!("Failed: {}", error)));
+            }
         }
     }
 }

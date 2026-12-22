@@ -308,9 +308,7 @@ pub trait TransferObserver: Send + Sync {
     ) {
     }
     fn on_chunk_transferred(&self, _transfer_id: Uuid, _bytes: u64) {}
-    fn on_transfer_complete(&self, _transfer_id: Uuid) {}
-    fn on_transfer_paused(&self, _transfer_id: Uuid) {}
-    fn on_transfer_failed(&self, _transfer_id: Uuid, _error: &TransferError) {}
+    fn on_transfer_finished(&self, _transfer_id: Uuid, _state: TransferState) {}
     fn on_file_complete(&self, _transfer_id: Uuid, _file_name: &str) {}
     /// Called when a text/clipboard sharing event is received and accepted.
     fn on_text_received(&self, _peer: SocketAddr, _job_name: String, _content: String) {}

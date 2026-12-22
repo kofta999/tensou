@@ -105,6 +105,7 @@ impl ConnectionManager {
     }
 
     fn configure_client() -> anyhow::Result<ClientConfig> {
+        #[allow(deprecated)]
         let rustls_config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(SkipServerVerification::new())
