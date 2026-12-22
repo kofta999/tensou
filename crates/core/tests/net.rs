@@ -981,6 +981,131 @@ async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that pausing and resuming a multi-file folder transfer in Overwrite
+/// mode continues from the persisted receiver state instead of restarting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64, Ordering};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("resume_overwrite");
+    std::fs::create_dir_all(&job_dir)?;
+
+    for i in 0..40 {
+        std::fs::write(job_dir.join(format!("small_{i}.bin")), vec![0x31u8; 4096])?;
+    }
+    for i in 0..20 {
+        std::fs::write(
+            job_dir.join(format!("medium_{i}.bin")),
+            vec![0x52u8; 256 * 1024],
+        )?;
+    }
+    for i in 0..2 {
+        let mut large = vec![0u8; 10 * 1024 * 1024];
+        rand::rng().fill_bytes(&mut large);
+        std::fs::write(job_dir.join(format!("large_{i}.bin")), &large)?;
+    }
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let transfer_id = Uuid::new_v4();
+
+    struct PauseAfterBytes {
+        cancel: CancellationToken,
+        is_paused: Arc<StdAtomicBool>,
+        seen: AtomicU64,
+        threshold: u64,
+    }
+    impl TransferObserver for PauseAfterBytes {
+        fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
+            if self.seen.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.threshold {
+                self.is_paused.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        cancel.clone(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let observer = Arc::new(PauseAfterBytes {
+        cancel,
+        is_paused: is_paused.clone(),
+        seen: AtomicU64::new(0),
+        threshold: 6 * 1024 * 1024,
+    });
+    let _ = client.process_chunks(observer, is_paused).await;
+    let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
+    let paused_error =
+        paused_event.expect_err("Paused transfer should signal failure to receiver observer");
+    assert_eq!(
+        paused_error,
+        tensou_core::protocol::TransferError::ConnectionLoss,
+        "Pausing should suspend with ConnectionLoss, not cancel"
+    );
+
+    // Resume with the same transfer id; this is how the GUI resumes a paused transfer.
+    let mut resumed = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let resumed_bytes = resumed.get_bytes_done();
+    let resumed_files = resumed.get_files_done();
+    assert!(
+        resumed_bytes > 0,
+        "Resumed transfer should keep previously received bytes (got {resumed_bytes})"
+    );
+    assert!(
+        resumed_files > 0,
+        "Resumed transfer should keep previously completed files (got {resumed_files})"
+    );
+    assert!(
+        resumed_bytes < resumed.get_total_bytes(),
+        "Resumed transfer should not restart with all bytes already done"
+    );
+
+    resumed
+        .process_chunks(
+            Arc::new(TestObserver {}),
+            Arc::new(StdAtomicBool::new(false)),
+        )
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    let received_job = dest_dir.path().join("resume_overwrite");
+    assert!(received_job.join("large_0.bin").exists());
+    assert!(received_job.join("large_1.bin").exists());
+    assert!(received_job.join("small_39.bin").exists());
+    assert!(received_job.join("medium_19.bin").exists());
+
+    server_handle.abort();
+    Ok(())
+}
+
 /// Perf fixture for the small-file pipeline (Step 0 of the small-file fixes).
 ///
 /// Env knobs:

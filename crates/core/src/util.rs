@@ -63,19 +63,34 @@ pub fn is_safe_relative_path(path: &Path) -> bool {
 
 /// Generate descriptive job name (e.g. "document.pdf and 2 other items")
 pub fn generate_job_name(paths: &[PathBuf]) -> String {
+    let Some(first) = paths.first() else {
+        return "Files".to_string();
+    };
+    let first_name = first
+        .file_name()
+        .map(|v| v.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Files".to_string());
+
     if paths.len() == 1 {
-        paths[0]
-            .file_name()
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Files".to_string())
+        first_name
     } else {
-        format!(
-            "{} and {} other items",
-            paths[0]
-                .file_name()
-                .map(|v| v.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            paths.len() - 1
-        )
+        format!("{} and {} other items", first_name, paths.len() - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_job_name_handles_empty_paths() {
+        assert_eq!(generate_job_name(&[]), "Files");
+    }
+
+    #[test]
+    fn generate_job_name_uses_first_item_and_count() {
+        let paths = vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
+        assert_eq!(generate_job_name(&paths), "a.txt and 1 other items");
     }
 }

@@ -65,6 +65,7 @@ impl PendingTransfer {
         transfer_id: Uuid,
         cancel_token: CancellationToken,
         mode: TransferMode,
+        is_resume: bool,
     ) -> anyhow::Result<AcceptResult> {
         match self.request.payload {
             TransferPayload::Files(manifest) => {
@@ -76,7 +77,7 @@ impl PendingTransfer {
                 let target_dir_clone = target_dir.to_path_buf();
                 let (instructions, staging, small_files_state) =
                     tokio::task::spawn_blocking(move || {
-                        protocol::manifest::parse(manifest, &target_dir_clone, mode)
+                        protocol::manifest::parse(manifest, &target_dir_clone, mode, is_resume)
                     })
                     .await??;
 
@@ -104,6 +105,13 @@ impl PendingTransfer {
                     );
                 let total_remaining_size = large_remaining_size + small_remaining_size;
                 let total_full_size = large_full_size + small_full_size;
+                let small_files_done =
+                    small_files_state.0.iter().filter(|done| **done).count() as u64;
+                let large_files_done = instructions
+                    .iter()
+                    .filter(|instruction| instruction.state.0.all())
+                    .count() as u64;
+                let files_done = small_files_done + large_files_done;
 
                 if !Self::is_space_available(total_remaining_size, target_dir).await {
                     let _ = staging.cleanup();
@@ -144,6 +152,7 @@ impl PendingTransfer {
                     sessions: Arc::new(sessions),
                     staging: staging.clone(),
                     total_files,
+                    files_done,
                 }))
             }
             TransferPayload::Text(content) => {

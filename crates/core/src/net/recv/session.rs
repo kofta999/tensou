@@ -18,6 +18,7 @@ pub struct Receiver {
     pub(super) sessions: Arc<HashMap<FileId, Arc<ReceiveSession>>>,
     pub(super) staging: Arc<TransferStaging>,
     pub(super) total_files: u64,
+    pub(super) files_done: u64,
 }
 
 impl Receiver {
@@ -112,7 +113,13 @@ impl Receiver {
             observer.clone(),
         );
         let large_fut = self.process_large_files(cancel_token);
-        tokio::try_join!(small_fut, large_fut)?;
+        // Wait for both halves to finish even when one fails. The large-file
+        // future is responsible for flushing writer state to disk; cancelling it
+        // early here would drop partially received large files and race with the
+        // sender reconnecting to resume the transfer.
+        let (small_res, large_res) = tokio::join!(small_fut, large_fut);
+        small_res?;
+        large_res?;
 
         tokio::task::spawn_blocking(move || {
             let _ = staging.cleanup();

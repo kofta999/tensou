@@ -18,11 +18,18 @@ pub fn run_gui(
     config: Arc<Mutex<Config>>,
     control_tx: mpsc::Sender<ConfigChange>,
 ) -> anyhow::Result<()> {
+    // The software renderer has black-frame/rendering issues on Windows.
+    // Use OpenGL (femtovg) there and keep the lightweight software renderer elsewhere.
+    #[cfg(target_os = "windows")]
+    let renderer = "femtovg";
+    #[cfg(not(target_os = "windows"))]
+    let renderer = "software";
+
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
-        .renderer_name("software".into());
+        .renderer_name(renderer.into());
     if let Err(err) = selector.select() {
-        tracing::error!("Failed to select backend: {:?}", err);
+        tracing::error!("Failed to select backend/renderer: {:?}", err);
     }
 
     let main_window = MainWindow::new()?;
@@ -33,7 +40,7 @@ pub fn run_gui(
         let app_data = main_window.global::<AppData>();
         app_data.set_device_uuid(cfg.device_uuid.clone().into());
         app_data.set_display_name(cfg.display_name.clone().into());
-        app_data.set_os_type(cfg.os_type.clone().into());
+        app_data.set_os_type(crate::state::normalize_os_type(&cfg.os_type).into());
         app_data.set_download_dir(cfg.target_dir.to_string_lossy().to_string().into());
         let mode_val = match cfg.transfer_mode {
             tensou_core::protocol::TransferMode::Unique => 0,

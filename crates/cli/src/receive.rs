@@ -81,6 +81,7 @@ impl TransferObserver for CliReceiveTransfer {
         bytes_done: u64,
         job_name: &str,
         total_files: u64,
+        files_done: u64,
         _cancel_token: CancellationToken,
     ) {
         // Only one active transfer bar at a time on the receiver. Clear any
@@ -95,7 +96,7 @@ impl TransferObserver for CliReceiveTransfer {
             job_name: job_name.to_string(),
             pb,
             files_total: total_files,
-            files_done: 0,
+            files_done,
         };
         entry.update_message();
         entry.pb.set_position(bytes_done);

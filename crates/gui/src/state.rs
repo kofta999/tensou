@@ -35,6 +35,26 @@ impl From<GuiScreen> for usize {
     }
 }
 
+pub fn transfer_error_detail(error: &TransferError) -> String {
+    match error {
+        TransferError::Cancelled => "Cancelled by you".to_string(),
+        TransferError::Rejected => "Declined by the receiver".to_string(),
+        TransferError::ConnectionLoss => "Connection lost".to_string(),
+        TransferError::DiskFull => "Not enough disk space on the receiver".to_string(),
+        TransferError::Other(message) if message.trim().is_empty() => "Transfer failed".to_string(),
+        TransferError::Other(message) => message.clone(),
+    }
+}
+
+pub fn normalize_os_type(os_type: &str) -> &'static str {
+    match os_type.trim().to_ascii_lowercase().as_str() {
+        "linux" => "linux",
+        "windows" | "win32" => "windows",
+        "macos" | "darwin" | "mac" | "osx" => "macos",
+        _ => "unknown",
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GuiDevice {
     pub display_name: String,
@@ -63,7 +83,7 @@ impl From<DiscoveredDevice> for GuiDevice {
         Self {
             display_name: value.display_name,
             device_uuid: value.device_uuid,
-            os_type: value.os_type,
+            os_type: normalize_os_type(&value.os_type).to_string(),
             initials,
             ip: ip.to_string(),
             port,
@@ -105,6 +125,9 @@ pub struct GuiTransfer {
     pub total_bytes: u64,
     pub bytes_transferred: u64,
     pub bytes_done_at_start: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub status_detail: String,
     pub start_time: Instant,
     pub cancel_token: CancellationToken,
     pub local_dir: std::path::PathBuf,
@@ -128,6 +151,8 @@ pub enum GuiEvent {
         job_name: String,
         total_bytes: u64,
         bytes_done: u64,
+        files_done: u64,
+        files_total: u64,
         cancel_token: CancellationToken,
         local_dir: std::path::PathBuf,
         peer_ip: String,
@@ -137,6 +162,9 @@ pub enum GuiEvent {
     ChunkTransferred {
         transfer_id: String,
         bytes: u64,
+    },
+    FileCompleted {
+        transfer_id: String,
     },
     TransferFinished {
         transfer_id: String,
@@ -170,6 +198,11 @@ pub enum GuiEvent {
         transfer_id: String,
     },
     ReceiverError(String),
+    ReceiverStatus {
+        message: String,
+        is_error: bool,
+    },
+    OperationError(String),
 }
 
 pub struct GuiTransferObserver {
@@ -186,7 +219,8 @@ impl TransferObserver for GuiTransferObserver {
         total_bytes: u64,
         bytes_done: u64,
         job_name: &str,
-        _total_files: u64,
+        total_files: u64,
+        files_done: u64,
         cancel_token: CancellationToken,
     ) {
         let _ = self.tx.send(GuiEvent::TransferStarted {
@@ -196,6 +230,8 @@ impl TransferObserver for GuiTransferObserver {
             job_name: job_name.to_string(),
             total_bytes,
             bytes_done,
+            files_done,
+            files_total: total_files,
             cancel_token,
             local_dir: self.target_dir.clone(),
             peer_ip: peer.ip().to_string(),
@@ -208,6 +244,12 @@ impl TransferObserver for GuiTransferObserver {
         let _ = self.tx.send(GuiEvent::ChunkTransferred {
             transfer_id: transfer_id.to_string(),
             bytes,
+        });
+    }
+
+    fn on_file_complete(&self, transfer_id: Uuid, _file_name: &str) {
+        let _ = self.tx.send(GuiEvent::FileCompleted {
+            transfer_id: transfer_id.to_string(),
         });
     }
 

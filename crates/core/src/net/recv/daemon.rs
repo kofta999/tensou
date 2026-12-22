@@ -209,6 +209,7 @@ impl ReceiverDaemon {
             receiver.total_full_size.saturating_sub(receiver.total_size),
             &receiver.job_name,
             receiver.total_files,
+            receiver.files_done,
             user_cancel_token.clone(),
         );
 
@@ -272,6 +273,7 @@ impl ReceiverDaemon {
             let peer = connection.remote_address();
 
             let pending = Self::read_transfer_request(&connection).await?;
+            let is_resume = consented_transfers.contains(pending.request.transfer_id);
             let is_accepted = Self::resolve_consent(
                 &config_clone,
                 &pending.request,
@@ -297,6 +299,7 @@ impl ReceiverDaemon {
                         transfer_id,
                         work_cancel_token.clone(),
                         mode,
+                        is_resume,
                     )
                     .await
                 {

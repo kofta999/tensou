@@ -69,6 +69,10 @@ export global AppData {
     // Cancel confirmation state
     in-out property <bool> has_cancel_confirmation: false;
     in-out property <CancelRequest> cancel_request;
+
+    // Receiver daemon status
+    in property <string> receiver_status: "Starting receiver...";
+    in property <bool> receiver_status_error: false;
 }
 
 export global Logic {
@@ -91,6 +95,8 @@ export global Logic {
     callback change_download_dir();
     callback consent_response(string, bool); // transfer_id, accepted
     callback direct_ip_changed(string);
+    callback validate_direct_ip(string) -> bool;
+    callback show_error(string);
     callback update_display_name(string);
     callback set_transfer_mode(int);
     callback toggle_auto_accept(bool);
@@ -101,4 +107,5 @@ export global ToastData {
     in-out property <bool> show: false;
     in-out property <string> message: "";
     in-out property <ToastType> toast_type: ToastType.info;
+    in-out property <int> generation: 0;
 }

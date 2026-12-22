@@ -271,6 +271,7 @@ pub trait TransferObserver: Send + Sync {
         _bytes_done: u64,
         _job_name: &str,
         _total_files: u64,
+        _files_done: u64,
         _cancel_token: CancellationToken,
     ) {
     }

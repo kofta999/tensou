@@ -145,6 +145,34 @@ impl Sender {
         large_count + small_count
     }
 
+    pub fn get_files_done(&self) -> u64 {
+        let large_done = self
+            .sessions
+            .iter()
+            .filter(|(file_id, _)| {
+                self.remote_large_file_states
+                    .get(file_id)
+                    .is_some_and(|state| state.0.all())
+            })
+            .count() as u64;
+        let small_done =
+            if let TransferPayload::Files(Manifest { small_files, .. }) = &self.request.payload {
+                small_files
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        self.remote_small_files_state
+                            .0
+                            .get(*index)
+                            .is_some_and(|done| *done)
+                    })
+                    .count() as u64
+            } else {
+                0
+            };
+        large_done + small_done
+    }
+
     pub fn get_bytes_done(&self) -> u64 {
         self.get_total_bytes()
             .saturating_sub(self.get_remaining_bytes())
@@ -206,6 +234,21 @@ impl Sender {
             tracing::info!("Sender: starting concurrent small + large transfer");
 
             match self.transfer_once(&observer).await {
+                Ok(()) if self.cancel_token.is_cancelled() => {
+                    // The transfer can finish its in-flight work between the
+                    // user pressing pause and the cancellation being observed
+                    // (for example when there are no large chunks left). Close
+                    // with the correct reason instead of reporting success.
+                    let err = if is_paused.load(std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!("Sender: transfer paused");
+                        protocol::TransferError::ConnectionLoss
+                    } else {
+                        tracing::info!("Sender: transfer cancelled");
+                        protocol::TransferError::Cancelled
+                    };
+                    self.close_with_error(&err);
+                    anyhow::bail!("Transfer cancelled or paused");
+                }
                 Ok(()) => {
                     tracing::info!("Sender: stream_chunks completed successfully, breaking loop");
                     break;
@@ -309,6 +352,11 @@ impl Sender {
         header.finish()?;
         tracing::debug!("Sender: chunk count header sent successfully");
 
+        let mut remaining_by_file: HashMap<FileId, usize> = HashMap::new();
+        for (file_id, _) in &tasks {
+            *remaining_by_file.entry(*file_id).or_default() += 1;
+        }
+
         let mut tasks = tasks.into_iter();
         let mut in_flight = JoinSet::new();
 
@@ -321,9 +369,18 @@ impl Sender {
 
         // Slide: as each completes, spawn its replacement
         while let Some(result) = in_flight.join_next().await {
-            result??; // JoinError or chunk error → propagate
+            let file_id = result??;
             if self.cancel_token.is_cancelled() {
                 anyhow::bail!("Transfer cancelled or paused");
+            }
+            if let Some(remaining) = remaining_by_file.get_mut(&file_id) {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0
+                    && let Some(session) = self.sessions.get(&file_id)
+                {
+                    let metadata = session.get_metadata();
+                    observer.on_file_complete(self.transfer_id, &metadata.relative_path);
+                }
             }
             if let Some((fid, cid)) = tasks.next() {
                 self.spawn_chunk(&mut in_flight, fid, cid, observer);
@@ -336,7 +393,7 @@ impl Sender {
     /// Clones Arc'd/Copy data and spawns a single chunk send task.
     fn spawn_chunk(
         &self,
-        join_set: &mut JoinSet<anyhow::Result<()>>,
+        join_set: &mut JoinSet<anyhow::Result<FileId>>,
         file_id: FileId,
         chunk_id: ChunkIndex,
         observer: &Arc<dyn TransferObserver>,
@@ -349,8 +406,10 @@ impl Sender {
 
         join_set.spawn(async move {
             tokio::select! {
-                _ = cancel.cancelled() => Ok(()),
-                result = Self::send_chunk(&conn, &session, transfer_id, chunk_id, &observer) => result,
+                _ = cancel.cancelled() => Ok(file_id),
+                result = Self::send_chunk(&conn, &session, transfer_id, chunk_id, &observer) => {
+                    result.map(|()| file_id)
+                }
             }
         });
     }
@@ -403,6 +462,10 @@ impl Sender {
                     connection_manager.close_reason()
                 {
                     let reason = String::from_utf8_lossy(&app_close.reason);
+                    if reason.trim().is_empty() {
+                        tracing::warn!("Transfer request rejected by remote.");
+                        anyhow::bail!("The receiver rejected your transfer request.");
+                    }
                     tracing::warn!("Transfer request rejected by remote: {}", reason);
                     anyhow::bail!("The receiver rejected your transfer request: {}", reason);
                 }

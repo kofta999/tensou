@@ -342,7 +342,7 @@ mod tests {
             small_files: vec![],
         };
 
-        let result = manifest::parse(manifest, staging_dir.path(), TransferMode::Unique);
+        let result = manifest::parse(manifest, staging_dir.path(), TransferMode::Unique, false);
         assert!(result.is_err(), "Path traversal should be rejected");
     }
 
@@ -384,7 +384,7 @@ mod tests {
         };
 
         let (instructions, _staging, _) =
-            manifest::parse(manifest, downloads_dir.path(), TransferMode::Unique).unwrap();
+            manifest::parse(manifest, downloads_dir.path(), TransferMode::Unique, false).unwrap();
         assert_eq!(instructions.len(), 2);
 
         // Check that paths are correctly updated to unique names

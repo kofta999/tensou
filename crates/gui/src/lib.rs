@@ -67,17 +67,28 @@ pub fn run() -> anyhow::Result<()> {
             let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), port);
 
             let daemon = match ReceiverDaemon::new(bind_addr, config_clone.clone()) {
-                Ok(daemon) => daemon,
+                Ok(daemon) => {
+                    let _ = daemon_event_tx.send(GuiEvent::ReceiverStatus {
+                        message: format!("Listening on UDP port {port}"),
+                        is_error: false,
+                    });
+                    daemon
+                }
                 Err(e) => {
                     tracing::error!("Failed to start receiver on UDP port {port}: {e}");
-                    let _ = daemon_event_tx.send(GuiEvent::ReceiverError(format!(
-                        "Receiver failed to start on UDP port {port}: {e}"
-                    )));
+                    let message = format!("Receiver failed to start on UDP port {port}: {e}");
+                    let _ = daemon_event_tx.send(GuiEvent::ReceiverError(message));
 
                     // Keep the GUI running and wait for a config change that may fix startup.
                     loop {
                         match control_rx.recv().await {
-                            Some(ConfigChange::RestartReceiver) => break,
+                            Some(ConfigChange::RestartReceiver) => {
+                                let _ = daemon_event_tx.send(GuiEvent::ReceiverStatus {
+                                    message: "Restarting receiver...".to_string(),
+                                    is_error: false,
+                                });
+                                break;
+                            }
                             Some(ConfigChange::ReloadDiscovery) => continue,
                             None => return,
                         }
@@ -112,6 +123,10 @@ pub fn run() -> anyhow::Result<()> {
                                 let _ = reload_tx.try_send(());
                             }
                             Some(ConfigChange::RestartReceiver) => {
+                                let _ = daemon_event_tx.send(GuiEvent::ReceiverStatus {
+                                    message: "Restarting receiver...".to_string(),
+                                    is_error: false,
+                                });
                                 cancel_token.cancel();
                                 (&mut daemon_fut).await;
                                 restart = true;
