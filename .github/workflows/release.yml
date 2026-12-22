@@ -54,11 +54,9 @@ jobs:
         run: cargo test --workspace
 
   package:
-    name: Package Application
+    name: Package (${{ matrix.platform }})
     needs: test
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tensou-v') || github.event_name == 'workflow_dispatch'
-    permissions:
-      contents: write
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -66,14 +64,22 @@ jobs:
         include:
           - os: ubuntu-22.04
             platform: linux
-            formats: appimage
+            target: x86_64-unknown-linux-gnu
+            formats: appimage,deb
           - os: windows-latest
             platform: windows
-            formats: nsis
+            target: x86_64-pc-windows-msvc
+            formats: wix
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v6
+
+      - name: Read Version from Cargo.toml
+        shell: bash
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Install System Dependencies (Linux)
         if: matrix.platform == 'linux'
@@ -102,23 +108,74 @@ jobs:
         with:
           node-version: 24
 
-      - name: Run Build and Package
+      - name: Build and Package GUI
         run: npx @crabnebula/packager --release --formats ${{ matrix.formats }}
 
-      - name: Copy Standalone Binary to Dist
+      - name: Build GUI RPM (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          cargo install --locked cargo-generate-rpm
+          cargo generate-rpm --output "dist/tensou-${{ env.VERSION }}-1.x86_64.rpm"
+
+      - name: Stage GUI Standalone / Archive
         shell: bash
         run: |
           mkdir -p dist
           if [ "${{ matrix.platform }}" = "windows" ]; then
-            cp target/release/tensou.exe dist/tensou.exe
+            cp target/release/tensou.exe "dist/tensou-${VERSION}-${{ matrix.target }}.exe"
           else
-            cp target/release/tensou dist/tensou
+            stage=$(mktemp -d)
+            cp target/release/tensou "$stage/tensou"
+            cp README.md LICENSE "$stage/"
+            tar -czf "dist/tensou-${VERSION}-${{ matrix.target }}.tar.gz" -C "$stage" .
+            rm -rf "$stage"
           fi
+
+      - name: Build and Stage CLI-Only Binary
+        shell: bash
+        run: |
+          cargo build --release --no-default-features
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cp target/release/tensou.exe "dist/tensou-cli-${VERSION}-${{ matrix.target }}.exe"
+          else
+            stage=$(mktemp -d)
+            cp target/release/tensou "$stage/tensou-cli"
+            cp README.md LICENSE "$stage/"
+            tar -czf "dist/tensou-cli-${VERSION}-${{ matrix.target }}.tar.gz" -C "$stage" .
+            rm -rf "$stage"
+          fi
+
+      - name: Upload Packaged Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tensou-v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Upload to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          append_body: true
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

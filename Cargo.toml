@@ -72,8 +72,16 @@ homepage = "https://github.com/kofta999/tensou"
 out-dir = "./dist"
 before-packaging-command = "cargo build --release"
 binaries-dir = "target/release"
-formats = ["appimage"]
-icons = ["assets/icon.png"]
+formats = ["appimage", "deb", "wix"]
+icons = ["assets/icon.png", "assets/icon.ico"]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/tensou", dest = "/usr/bin/tensou", mode = "0755" },
+    { source = "packaging/tensou.desktop", dest = "/usr/share/applications/tensou.desktop", mode = "0644" },
+    { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/tensou.png", mode = "0644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/tensou/LICENSE", mode = "0644", doc = true },
+]
 
 [features]
 default = ["gui"]
