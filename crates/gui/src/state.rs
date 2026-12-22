@@ -94,6 +94,7 @@ impl From<DiscoveredDevice> for GuiDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferStatus {
     Active,
+    Pausing,
     Paused,
     Resuming,
     Reconnecting { attempt: u32 },
@@ -106,6 +107,7 @@ impl std::fmt::Display for TransferStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Active => write!(f, "Active"),
+            Self::Pausing => write!(f, "Pausing..."),
             Self::Paused => write!(f, "Paused"),
             Self::Resuming => write!(f, "Resuming..."),
             Self::Reconnecting { attempt } => write!(f, "Reconnecting ({})", attempt),
@@ -189,6 +191,9 @@ pub enum GuiEvent {
         attempt: u32,
     },
     TransferReconnected {
+        transfer_id: String,
+    },
+    TransferPausing {
         transfer_id: String,
     },
     TransferPaused {

@@ -235,7 +235,11 @@ pub fn spawn_transfers(
                                         ToastType::Info,
                                     );
                                     completed_transfers.push(failed_t);
-                                } else if transfers[pos].status == TransferStatus::Paused {
+                                } else if matches!(
+                                    transfers[pos].status,
+                                    TransferStatus::Pausing | TransferStatus::Paused
+                                ) {
+                                    transfers[pos].status = TransferStatus::Paused;
                                     show_toast(
                                         main_window_weak_transfers.clone(),
                                         format!("Paused: {}", transfers[pos].job_name),
@@ -320,6 +324,14 @@ pub fn spawn_transfers(
                             }
                             active_dirty = true;
                         }
+                        GuiEvent::TransferPausing { transfer_id } => {
+                            if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id) {
+                                if t.status == TransferStatus::Active {
+                                    t.status = TransferStatus::Pausing;
+                                }
+                            }
+                            active_dirty = true;
+                        }
                         GuiEvent::TransferPaused { transfer_id } => {
                             if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id) {
                                 t.status = TransferStatus::Paused;
@@ -397,6 +409,7 @@ pub fn spawn_transfers(
                                         TransferStatus::Reconnecting { attempt } => {
                                             format!("Reconnecting ({})", attempt)
                                         }
+                                        TransferStatus::Pausing => "Pausing...".to_string(),
                                         TransferStatus::Paused => "Paused".to_string(),
                                         TransferStatus::Resuming => "Resuming...".to_string(),
                                         _ => {
@@ -414,6 +427,18 @@ pub fn spawn_transfers(
                                             }
                                         }
                                     };
+
+                                    let (pause_button_text, pause_button_enabled, is_paused) =
+                                        match &t.status {
+                                            TransferStatus::Pausing => {
+                                                ("Pausing...", false, false)
+                                            }
+                                            TransferStatus::Paused => ("Resume", true, true),
+                                            TransferStatus::Resuming => {
+                                                ("Resuming...", false, false)
+                                            }
+                                            _ => ("Pause", true, false),
+                                        };
 
                                     let bytes_label = if t.bytes_done_at_start > 0 {
                                         format!("{:.1} / {:.1} MB (+{:.1} MB resumed)",
@@ -442,6 +467,9 @@ pub fn spawn_transfers(
                                         progress,
                                         speed_eta: speed_eta.into(),
                                         status_detail: "".into(),
+                                        pause_button_text: pause_button_text.into(),
+                                        pause_button_enabled,
+                                        is_paused,
                                         timestamp: t.timestamp.clone().into(),
                                         peer_name: t.peer_name.clone().into(),
                                     }
@@ -467,6 +495,9 @@ pub fn spawn_transfers(
                                         progress: 1.0,
                                         speed_eta: t.status.to_string().into(),
                                         status_detail: t.status_detail.clone().into(),
+                                        pause_button_text: "Pause".into(),
+                                        pause_button_enabled: false,
+                                        is_paused: false,
                                         timestamp: t.timestamp.clone().into(),
                                         peer_name: t.peer_name.clone().into(),
                                     }

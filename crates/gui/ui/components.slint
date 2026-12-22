@@ -185,16 +185,18 @@ export component TabButton inherits Rectangle {
 export component ZenButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
+    in property <bool> enabled: true;
     in property <image> icon: @image-url("");
     in property <bool> has_icon: false;
     callback clicked();
 
     height: 44px;
-    background: primary ? (touch.has-hover ? Theme.primary.mix(#ffffff, 20%) : Theme.primary) : (touch.has-hover ? Theme.surface-hover : Theme.surface);
+    background: !root.enabled ? (primary ? Theme.primary.mix(#000000, 55%) : Theme.surface)
+        : (primary ? (touch.has-hover ? Theme.primary.mix(#ffffff, 20%) : Theme.primary) : (touch.has-hover ? Theme.surface-hover : Theme.surface));
 
     border-radius: 8px;
     border-width: primary ? 0px : 1px;
-    border-color: primary ? transparent : (touch.has-hover ? Theme.secondary : Theme.surface-hover);
+    border-color: !root.enabled ? Theme.surface-hover : (primary ? transparent : (touch.has-hover ? Theme.secondary : Theme.surface-hover));
     clip: true;
 
     animate background { duration: 150ms; }
@@ -208,13 +210,13 @@ export component ZenButton inherits Rectangle {
             source: icon;
             width: 16px;
             height: 16px;
-            colorize: primary ? Theme.text-dark : Theme.text-primary;
+            colorize: !root.enabled ? Theme.text-secondary : (primary ? Theme.text-dark : Theme.text-primary);
             y: (parent.height - self.height) / 2;
         }
 
         Text {
             text: root.text;
-            color: primary ? Theme.text-dark : Theme.text-primary;
+            color: !root.enabled ? Theme.text-secondary : (primary ? Theme.text-dark : Theme.text-primary);
             font-weight: 800;
             font-size: 14px;
             vertical-alignment: center;
@@ -222,9 +224,12 @@ export component ZenButton inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: pointer; // Visual cursor feedback
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default; // Visual cursor feedback
         clicked => {
-            root.clicked();
+            if (root.enabled) {
+                root.clicked();
+            }
         }
     }
 }

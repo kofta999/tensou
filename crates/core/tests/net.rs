@@ -1106,6 +1106,78 @@ async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that pausing during the small-file phase reports a resumable
+/// connection loss instead of an "unexpected end of file" transfer failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pause_during_small_file_stream_is_connection_loss() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("small_pause");
+    std::fs::create_dir_all(&job_dir)?;
+
+    for i in 0..120 {
+        std::fs::write(job_dir.join(format!("small_{i}.bin")), vec![0x7Au8; 4096])?;
+    }
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    struct PauseAfterFirstFile {
+        cancel: CancellationToken,
+        is_paused: Arc<StdAtomicBool>,
+        paused: StdAtomicBool,
+    }
+    impl TransferObserver for PauseAfterFirstFile {
+        fn on_file_complete(&self, _id: Uuid, _path: &str) {
+            if !self.paused.swap(true, Ordering::Relaxed) {
+                self.is_paused.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        cancel.clone(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    let observer = Arc::new(PauseAfterFirstFile {
+        cancel,
+        is_paused: is_paused.clone(),
+        paused: StdAtomicBool::new(false),
+    });
+    let _ = client.process_chunks(observer, is_paused).await;
+
+    let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
+    let paused_error =
+        paused_event.expect_err("Paused transfer should signal failure to receiver observer");
+    assert_eq!(
+        paused_error,
+        tensou_core::protocol::TransferError::ConnectionLoss,
+        "Pausing during small files should suspend with ConnectionLoss"
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
 /// Perf fixture for the small-file pipeline (Step 0 of the small-file fixes).
 ///
 /// Env knobs:

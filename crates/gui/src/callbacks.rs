@@ -484,15 +484,17 @@ pub fn setup(
             tracing::info!("Pause clicked for transfer: {}", transfer_id,);
             let mut transfers = local_transfers.lock().unwrap();
             if let Some(transfer) = transfers.iter_mut().find(|t| transfer_id == t.id) {
-                transfer.status = TransferStatus::Paused;
+                // The sender task sends TransferPaused once in-flight chunks have
+                // finished; until then keep the transfer in the Pausing state so
+                // the UI does not offer Resume while progress is still moving.
+                transfer.status = TransferStatus::Pausing;
+                let _ = event_pause_tx.send(GuiEvent::TransferPausing {
+                    transfer_id: transfer_id.to_string(),
+                });
                 transfer
                     .is_paused
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 transfer.cancel_token.cancel();
-
-                let _ = event_pause_tx.send(GuiEvent::TransferPaused {
-                    transfer_id: transfer_id.to_string(),
-                });
             }
         }
     });
@@ -798,6 +800,7 @@ fn send_file_background(
                     target_dir: local_dir,
                 });
 
+                let pause_flag = is_paused.clone();
                 match client.process_chunks(observer, is_paused).await {
                     Ok(()) => {
                         let _ = tx_clone.send(GuiEvent::TransferFinished {
@@ -807,9 +810,13 @@ fn send_file_background(
                     Err(_) if client.cancel_token.is_cancelled() => {
                         // Intentional pause or cancel — send.rs already closed
                         // the connection with the appropriate reason ("Paused" or
-                        // "Cancelled"). The GUI state machine already set the
-                        // correct status before triggering the token, so we
-                        // don't fire a redundant TransferFailed event here.
+                        // "Cancelled"). Report the pause only after all in-flight
+                        // chunks have finished sending.
+                        if pause_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = tx_clone.send(GuiEvent::TransferPaused {
+                                transfer_id: transfer_id.to_string(),
+                            });
+                        }
                     }
                     Err(e) => {
                         let error = net::classify_transfer_error(&e);

@@ -35,6 +35,49 @@ fn transfer_error_from_application_close(app_close: &quinn::ApplicationClose) ->
     TransferError::from_code(code).unwrap_or(TransferError::ConnectionLoss)
 }
 
+/// Returns whether an error came from a chunk stream being truncated or
+/// interrupted (for example the sender pausing mid-chunk), rather than from
+/// corrupt or malformed data.
+pub(crate) fn is_interrupted_stream_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+            );
+        }
+        if let Some(read_err) = cause.downcast_ref::<quinn::ReadError>() {
+            return matches!(
+                read_err,
+                quinn::ReadError::Reset(_) | quinn::ReadError::ConnectionLost(_)
+            );
+        }
+        if let Some(read_exact_err) = cause.downcast_ref::<quinn::ReadExactError>() {
+            return match read_exact_err {
+                quinn::ReadExactError::FinishedEarly(_) => true,
+                quinn::ReadExactError::ReadError(read_err) => matches!(
+                    read_err,
+                    quinn::ReadError::Reset(_) | quinn::ReadError::ConnectionLost(_)
+                ),
+            };
+        }
+        if let Some(read_to_end_err) = cause.downcast_ref::<quinn::ReadToEndError>() {
+            return matches!(
+                read_to_end_err,
+                quinn::ReadToEndError::Read(
+                    quinn::ReadError::Reset(_) | quinn::ReadError::ConnectionLost(_)
+                )
+            );
+        }
+        false
+    })
+}
+
 pub fn classify_transfer_error(err: &anyhow::Error) -> TransferError {
     for cause in err.chain() {
         // Preserve already-typed transfer errors.
@@ -187,6 +230,22 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    #[test]
+    fn interrupted_stream_errors_are_detected() {
+        let truncated: anyhow::Error =
+            io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of file").into();
+        assert!(is_interrupted_stream_error(&truncated));
+
+        let reset: anyhow::Error = quinn::ReadError::Reset(quinn::VarInt::from_u32(0)).into();
+        assert!(is_interrupted_stream_error(&reset));
+
+        let finished_early: anyhow::Error = quinn::ReadExactError::FinishedEarly(3).into();
+        assert!(is_interrupted_stream_error(&finished_early));
+
+        let too_long: anyhow::Error = quinn::ReadToEndError::TooLong.into();
+        assert!(!is_interrupted_stream_error(&too_long));
     }
 
     #[test]

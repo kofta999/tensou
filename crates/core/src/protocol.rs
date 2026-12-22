@@ -107,6 +107,40 @@ mod tests {
         assert_eq!(m.get_chunk_size(0), 100);
     }
 
+    /// Verifies expected_chunk_size returns None for out-of-range indices or zero-sized chunks.
+    #[test]
+    fn expected_chunk_size_checks_bounds() {
+        let m = Metadata {
+            file_id: 0,
+            relative_path: "".into(),
+            size: 10,
+            chunk_size: 4,
+            modified: 0,
+        };
+        assert_eq!(m.expected_chunk_size(0), Some(4));
+        assert_eq!(m.expected_chunk_size(1), Some(4));
+        assert_eq!(m.expected_chunk_size(2), Some(2));
+        assert_eq!(m.expected_chunk_size(3), None);
+
+        let zero_chunk = Metadata {
+            file_id: 0,
+            relative_path: "".into(),
+            size: 10,
+            chunk_size: 0,
+            modified: 0,
+        };
+        assert_eq!(zero_chunk.expected_chunk_size(0), None);
+
+        let empty = Metadata {
+            file_id: 0,
+            relative_path: "".into(),
+            size: 0,
+            chunk_size: 4,
+            modified: 0,
+        };
+        assert_eq!(empty.expected_chunk_size(0), None);
+    }
+
     /// Verifies that constructing a JobInstruction is a pure in-memory operation without disk side-effects.
     #[test]
     fn job_instruction_new_is_memory_only() {

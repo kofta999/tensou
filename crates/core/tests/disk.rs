@@ -79,6 +79,56 @@ impl TransferObserver for ChunkSignalObserver {
     }
 }
 
+/// Verifies that a truncated chunk stream is rejected as an interrupted
+/// connection rather than being treated as disk corruption or cancelling the
+/// whole transfer.
+#[tokio::test]
+async fn test_truncated_chunk_is_rejected_as_interrupted() -> anyhow::Result<()> {
+    use tensou_core::net::classify_transfer_error;
+    use tensou_core::protocol::{ChunkHeader, TransferError};
+
+    let dest_dir = tempdir()?;
+    let metadata = Metadata {
+        file_id: 0,
+        relative_path: "truncated.bin".to_string(),
+        size: 8,
+        chunk_size: 4,
+        modified: 0,
+    };
+    let instruction = JobInstruction::new(metadata);
+    let cancel_token = CancellationToken::new();
+    let staging = make_staging(dest_dir.path(), None);
+    let receive_session = ReceiveSession::new(
+        instruction,
+        Uuid::new_v4(),
+        Arc::new(TestObserver {}),
+        cancel_token.clone(),
+        staging,
+    );
+
+    let header = ChunkHeader {
+        file_id: 0,
+        index: 0,
+        hash: ChunkHeader::hash_chunk(&[0u8; 4]),
+    };
+    let err = receive_session
+        .write_chunk(header, vec![0u8; 3])
+        .await
+        .expect_err("truncated chunk must be rejected");
+
+    assert_eq!(classify_transfer_error(&err), TransferError::ConnectionLoss);
+    assert!(
+        !cancel_token.is_cancelled(),
+        "a truncated chunk must not cancel the shared transfer token"
+    );
+    assert!(
+        !dest_dir.path().join("truncated.bin").exists(),
+        "truncated data must not be written to disk"
+    );
+
+    Ok(())
+}
+
 /// Verifies that cancellation mid-transfer leaves the partial .part file intact.
 #[tokio::test]
 async fn test_cancel_preserves_partial_files() -> anyhow::Result<()> {

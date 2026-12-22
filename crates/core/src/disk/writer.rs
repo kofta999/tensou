@@ -3,7 +3,7 @@ use crate::{
     disk::TransferStaging,
     protocol::{
         ChunkHeader, ChunkPacket, ChunkPacketReceiver, ChunkPacketSender, JobInstruction, Metadata,
-        State, TransferObserver,
+        State, TransferError, TransferObserver,
     },
 };
 use std::collections::HashSet;
@@ -293,6 +293,26 @@ impl ReceiveSession {
     }
 
     pub async fn write_chunk(&self, header: ChunkHeader, bytes: Vec<u8>) -> anyhow::Result<()> {
+        let expected_len = self
+            .inner
+            .metadata
+            .expected_chunk_size(header.index)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid chunk index {} for {:?}",
+                    header.index,
+                    self.inner.metadata.relative_path
+                )
+            })?;
+        let actual_len = bytes.len() as u64;
+        if actual_len != expected_len {
+            let err = anyhow::Error::new(TransferError::ConnectionLoss);
+            return Err(err.context(format!(
+                "Truncated chunk {} for {:?}: got {} bytes, expected {}",
+                header.index, self.inner.metadata.relative_path, actual_len, expected_len
+            )));
+        }
+
         let maybe_rx = self.rx.lock().unwrap().take();
         if let Some(rx) = maybe_rx {
             let inner = self.inner.clone();

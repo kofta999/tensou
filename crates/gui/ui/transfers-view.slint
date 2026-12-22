@@ -128,13 +128,14 @@ export component TransfersView inherits VerticalLayout {
                                 HorizontalLayout {
                                     spacing: 6px;
                                     if transfer.is_sender: ZenButton {
-                                        text: transfer.speed_eta == "Paused" ? "Resume" : "Pause";
-                                        width: 72px;
+                                        text: transfer.pause_button_text;
+                                        enabled: transfer.pause_button_enabled;
+                                        width: 88px;
                                         height: 32px;
                                         clicked => {
-                                            if (transfer.speed_eta == "Paused") {
+                                            if (transfer.is_paused) {
                                                 Logic.resume_transfer(transfer.id);
-                                            } else {
+                                            } else if (transfer.pause_button_enabled) {
                                                 Logic.pause_transfer(transfer.id);
                                             }
                                         }

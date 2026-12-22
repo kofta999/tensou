@@ -90,6 +90,19 @@ impl Metadata {
             self.chunk_size
         }
     }
+
+    /// Returns the expected payload length for a valid chunk index, or `None`
+    /// if the chunk size is zero or the index is out of range.
+    pub fn expected_chunk_size(&self, index: u64) -> Option<u64> {
+        if self.chunk_size == 0 {
+            return None;
+        }
+        let total_chunks = self.size.div_ceil(self.chunk_size);
+        if index >= total_chunks {
+            return None;
+        }
+        Some(self.get_chunk_size(index))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

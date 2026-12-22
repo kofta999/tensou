@@ -1,8 +1,8 @@
-use crate::protocol::TransferObserver;
 use crate::{
     FileId,
     disk::{ReceiveSession, SmallFilePayload, TransferStaging},
-    protocol::wire,
+    net::error,
+    protocol::{TransferError, TransferObserver, wire},
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::io::AsyncReadExt;
@@ -80,7 +80,15 @@ impl Receiver {
 
         let net_res =
             Self::read_small_files_from_stream(&mut reader, file_count, tx.clone(), cancel_token)
-                .await;
+                .await
+                .or_else(|e| {
+                    if error::is_interrupted_stream_error(&e) {
+                        Err(anyhow::Error::new(TransferError::ConnectionLoss)
+                            .context(format!("Small-file stream interrupted: {e}")))
+                    } else {
+                        Err(e)
+                    }
+                });
         drop(tx);
 
         let disk_res = tokio::task::spawn_blocking(move || {
@@ -173,7 +181,16 @@ impl Receiver {
                         return anyhow::Ok(());
                     }
                     res = async {
-                        let (header, data_buf) = wire::read_large_file(&mut chunk_stream).await?;
+                        let (header, data_buf) = match wire::read_large_file(&mut chunk_stream).await
+                        {
+                            Ok(chunk) => chunk,
+                            Err(e) if error::is_interrupted_stream_error(&e) => {
+                                let err = anyhow::Error::new(TransferError::ConnectionLoss);
+                                return Err(err
+                                    .context(format!("Chunk stream interrupted: {e}")));
+                            }
+                            Err(e) => return Err(e),
+                        };
                         let session = sessions_clone
                             .get(&header.file_id)
                             .ok_or_else(|| anyhow::anyhow!("Invalid file_id from client"))?;

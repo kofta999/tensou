@@ -190,7 +190,11 @@ impl Sender {
         self.connection_manager.close_with(0, b"");
     }
 
-    async fn transfer_once(&mut self, observer: &Arc<dyn TransferObserver>) -> anyhow::Result<()> {
+    async fn transfer_once(
+        &mut self,
+        observer: &Arc<dyn TransferObserver>,
+        is_paused: &Arc<AtomicBool>,
+    ) -> anyhow::Result<()> {
         let small_done = Arc::new(AtomicBool::new(false));
         let small_stream = self.open_small_stream().await?;
         let small_done_c = small_done.clone();
@@ -212,7 +216,7 @@ impl Sender {
             anyhow::Ok(())
         };
 
-        let large_fut = self.stream_chunks(task_list, observer);
+        let large_fut = self.stream_chunks(task_list, observer, is_paused);
         let res = tokio::try_join!(small_fut, large_fut);
 
         if small_done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -233,7 +237,7 @@ impl Sender {
         loop {
             tracing::info!("Sender: starting concurrent small + large transfer");
 
-            match self.transfer_once(&observer).await {
+            match self.transfer_once(&observer, &is_paused).await {
                 Ok(()) if self.cancel_token.is_cancelled() => {
                     // The transfer can finish its in-flight work between the
                     // user pressing pause and the cancellation being observed
@@ -341,6 +345,7 @@ impl Sender {
         &self,
         tasks: Vec<(FileId, ChunkIndex)>,
         observer: &Arc<dyn TransferObserver>,
+        is_paused: &Arc<AtomicBool>,
     ) -> anyhow::Result<()> {
         // Tell receiver how many chunks to expect in this batch
         tracing::info!(
@@ -362,18 +367,22 @@ impl Sender {
 
         // Fill initial window
         for _ in 0..crate::transport().max_concurrent_streams {
+            if self.cancel_token.is_cancelled() {
+                break;
+            }
             if let Some((fid, cid)) = tasks.next() {
-                self.spawn_chunk(&mut in_flight, fid, cid, observer);
+                self.spawn_chunk(&mut in_flight, fid, cid, observer, is_paused.clone());
             }
         }
 
-        // Slide: as each completes, spawn its replacement
+        // Slide: as each completes, spawn its replacement. Once paused or
+        // cancelled, stop scheduling new chunks but wait for in-flight sends
+        // to finish cleanly instead of aborting them mid-stream.
         while let Some(result) = in_flight.join_next().await {
-            let file_id = result??;
-            if self.cancel_token.is_cancelled() {
-                anyhow::bail!("Transfer cancelled or paused");
-            }
-            if let Some(remaining) = remaining_by_file.get_mut(&file_id) {
+            let sent_file_id = result??;
+            if let Some(file_id) = sent_file_id
+                && let Some(remaining) = remaining_by_file.get_mut(&file_id)
+            {
                 *remaining = remaining.saturating_sub(1);
                 if *remaining == 0
                     && let Some(session) = self.sessions.get(&file_id)
@@ -382,8 +391,11 @@ impl Sender {
                     observer.on_file_complete(self.transfer_id, &metadata.relative_path);
                 }
             }
+            if self.cancel_token.is_cancelled() {
+                continue;
+            }
             if let Some((fid, cid)) = tasks.next() {
-                self.spawn_chunk(&mut in_flight, fid, cid, observer);
+                self.spawn_chunk(&mut in_flight, fid, cid, observer, is_paused.clone());
             }
         }
 
@@ -393,10 +405,11 @@ impl Sender {
     /// Clones Arc'd/Copy data and spawns a single chunk send task.
     fn spawn_chunk(
         &self,
-        join_set: &mut JoinSet<anyhow::Result<FileId>>,
+        join_set: &mut JoinSet<anyhow::Result<Option<FileId>>>,
         file_id: FileId,
         chunk_id: ChunkIndex,
         observer: &Arc<dyn TransferObserver>,
+        is_paused: Arc<AtomicBool>,
     ) {
         let conn = self.connection_manager.connection();
         let session = self.sessions[&file_id].clone();
@@ -405,10 +418,22 @@ impl Sender {
         let cancel = self.cancel_token.clone();
 
         join_set.spawn(async move {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+
+            let send = Self::send_chunk(&conn, &session, transfer_id, chunk_id, &observer);
+            tokio::pin!(send);
+
             tokio::select! {
-                _ = cancel.cancelled() => Ok(file_id),
-                result = Self::send_chunk(&conn, &session, transfer_id, chunk_id, &observer) => {
-                    result.map(|()| file_id)
+                result = &mut send => result.map(|()| Some(file_id)),
+                _ = cancel.cancelled() => {
+                    if is_paused.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Pausing should let the in-flight chunk finish cleanly.
+                        send.await.map(|()| Some(file_id))
+                    } else {
+                        Ok(None)
+                    }
                 }
             }
         });
