@@ -423,7 +423,7 @@ mod tests {
             small_files: vec![],
         };
 
-        let (instructions, _staging, _, _) = manifest::parse(
+        let parsed = manifest::parse(
             manifest,
             downloads_dir.path(),
             TransferMode::Unique,
@@ -431,6 +431,7 @@ mod tests {
             None,
         )
         .unwrap();
+        let instructions = parsed.instructions;
         assert_eq!(instructions.len(), 2);
 
         // Check that paths are correctly updated to unique names
@@ -462,7 +463,7 @@ mod tests {
             small_files: vec![],
         };
 
-        let (_, _, _, first_mappings) = manifest::parse(
+        let first = manifest::parse(
             manifest.clone(),
             downloads_dir.path(),
             TransferMode::Unique,
@@ -470,12 +471,15 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(first_mappings.get("webcache").map(String::as_str), Some("webcache (2)"));
+        assert_eq!(
+            first.unique_mappings.get("webcache").map(String::as_str),
+            Some("webcache (2)")
+        );
 
         // Resuming with the cached mapping from attempt 1 must stay in "webcache (1)".
         let mut cached = std::collections::HashMap::new();
         cached.insert("webcache".to_string(), "webcache (1)".to_string());
-        let (instructions, staging, _, resumed_mappings) = manifest::parse(
+        let resumed = manifest::parse(
             manifest,
             downloads_dir.path(),
             TransferMode::Unique,
@@ -484,8 +488,14 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(resumed_mappings, cached);
-        assert_eq!(instructions[0].metadata.relative_path, "webcache (1)/data.bin");
-        assert_eq!(staging.top_level_prefix.as_deref(), Some("webcache (1)"));
+        assert_eq!(resumed.unique_mappings, cached);
+        assert_eq!(
+            resumed.instructions[0].metadata.relative_path,
+            "webcache (1)/data.bin"
+        );
+        assert_eq!(
+            resumed.staging.top_level_prefix.as_deref(),
+            Some("webcache (1)")
+        );
     }
 }

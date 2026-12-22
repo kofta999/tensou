@@ -16,6 +16,12 @@ pub enum AcceptResult {
     Text,
 }
 
+pub(super) struct AcceptOptions {
+    pub(super) mode: TransferMode,
+    pub(super) is_resume: bool,
+    pub(super) existing_unique_mappings: Option<HashMap<String, String>>,
+}
+
 pub(super) struct PendingTransfer {
     pub(super) connection: quinn::Connection,
     pub(super) send_stream: quinn::SendStream,
@@ -65,10 +71,13 @@ impl PendingTransfer {
         observer: Arc<dyn TransferObserver>,
         transfer_id: Uuid,
         cancel_token: CancellationToken,
-        mode: TransferMode,
-        is_resume: bool,
-        existing_unique_mappings: Option<HashMap<String, String>>,
+        options: AcceptOptions,
     ) -> anyhow::Result<AcceptResult> {
+        let AcceptOptions {
+            mode,
+            is_resume,
+            existing_unique_mappings,
+        } = options;
         match self.request.payload {
             TransferPayload::Files(manifest) => {
                 let job_name = manifest.job_name.clone();
@@ -77,17 +86,22 @@ impl PendingTransfer {
                 let small_full_size: u64 = small_sizes.iter().sum();
 
                 let target_dir_clone = target_dir.to_path_buf();
-                let (instructions, staging, small_files_state, unique_mappings) =
-                    tokio::task::spawn_blocking(move || {
-                        protocol::manifest::parse(
-                            manifest,
-                            &target_dir_clone,
-                            mode,
-                            is_resume,
-                            existing_unique_mappings,
-                        )
-                    })
-                    .await??;
+                let parsed = tokio::task::spawn_blocking(move || {
+                    protocol::manifest::parse(
+                        manifest,
+                        &target_dir_clone,
+                        mode,
+                        is_resume,
+                        existing_unique_mappings,
+                    )
+                })
+                .await??;
+                let protocol::manifest::ParsedManifest {
+                    instructions,
+                    staging,
+                    small_files_state,
+                    unique_mappings,
+                } = parsed;
 
                 staging.clone().prepare_destination(&instructions).await?;
 

@@ -321,10 +321,10 @@ pub fn spawn_transfers(
                             active_dirty = true;
                         }
                         GuiEvent::TransferPausing { transfer_id } => {
-                            if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id) {
-                                if t.status == TransferStatus::Active {
-                                    t.status = TransferStatus::Pausing;
-                                }
+                            if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id)
+                                && t.status == TransferStatus::Active
+                            {
+                                t.status = TransferStatus::Pausing;
                             }
                             active_dirty = true;
                         }

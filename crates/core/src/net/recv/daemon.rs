@@ -4,7 +4,7 @@ use crate::{
     net::{
         error,
         recv::{
-            pending::{AcceptResult, PendingTransfer},
+            pending::{AcceptOptions, AcceptResult, PendingTransfer},
             session::Receiver,
         },
     },
@@ -319,9 +319,11 @@ impl ReceiverDaemon {
                         observer_clone.clone(),
                         transfer_id,
                         work_cancel_token.clone(),
-                        mode,
-                        is_resume,
-                        existing_unique_mappings,
+                        AcceptOptions {
+                            mode,
+                            is_resume,
+                            existing_unique_mappings,
+                        },
                     )
                     .await
                 {

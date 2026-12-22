@@ -87,12 +87,12 @@ impl Receiver {
         let net_res =
             Self::read_small_files_from_stream(&mut reader, file_count, tx.clone(), cancel_token)
                 .await
-                .or_else(|e| {
+                .map_err(|e| {
                     if error::is_interrupted_stream_error(&e) {
-                        Err(anyhow::Error::new(TransferError::ConnectionLoss)
-                            .context(format!("Small-file stream interrupted: {e}")))
+                        anyhow::Error::new(TransferError::ConnectionLoss)
+                            .context(format!("Small-file stream interrupted: {e}"))
                     } else {
-                        Err(e)
+                        e
                     }
                 });
         drop(tx);

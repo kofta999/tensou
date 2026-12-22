@@ -104,18 +104,20 @@ fn rewrite_relative_path(metadata: &mut Metadata, unique_mappings: &HashMap<Stri
     }
 }
 
+pub struct ParsedManifest {
+    pub instructions: Vec<JobInstruction>,
+    pub staging: Arc<TransferStaging>,
+    pub small_files_state: State,
+    pub unique_mappings: HashMap<String, String>,
+}
+
 pub fn parse(
     manifest: Manifest,
     downloads_dir: &Path,
     transfer_mode: TransferMode,
     is_resume: bool,
     existing_unique_mappings: Option<HashMap<String, String>>,
-) -> anyhow::Result<(
-    Vec<JobInstruction>,
-    Arc<TransferStaging>,
-    State,
-    HashMap<String, String>,
-)> {
+) -> anyhow::Result<ParsedManifest> {
     let mut instructions = Vec::new();
     let unique_mappings = existing_unique_mappings
         .unwrap_or_else(|| get_unique_paths(&manifest, downloads_dir, transfer_mode));
@@ -283,7 +285,12 @@ pub fn parse(
         }
     }
 
-    Ok((instructions, staging, State(small_files_state), unique_mappings))
+    Ok(ParsedManifest {
+        instructions,
+        staging,
+        small_files_state: State(small_files_state),
+        unique_mappings,
+    })
 }
 
 pub type SendSessionMap = HashMap<FileId, Arc<SendSession>>;
