@@ -128,6 +128,12 @@ impl TransferObserver for CliReceiveTransfer {
         }
     }
 
+    fn on_transfer_paused(&self, transfer_id: Uuid) {
+        if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
+            entry.pb.finish_and_clear();
+        }
+    }
+
     fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
         if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
             entry.pb.finish_and_clear();

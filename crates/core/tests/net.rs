@@ -10,6 +10,7 @@ use tensou_core::net::Sender;
 use tensou_core::protocol::SenderInfo;
 use tensou_core::protocol::TransferConsentHandler;
 use tensou_core::protocol::TransferObserver;
+use tensou_core::protocol::TransferState;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -57,26 +58,34 @@ struct TestObserver;
 impl TransferObserver for TestObserver {}
 
 struct SignalObserver {
-    done_tx: tokio::sync::mpsc::UnboundedSender<Result<(), tensou_core::protocol::TransferError>>,
+    done_tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
 }
 impl TransferObserver for SignalObserver {
     fn on_transfer_complete(&self, _transfer_id: Uuid) {
-        let _ = self.done_tx.send(Ok(()));
+        let _ = self.done_tx.send(TransferState::Completed);
+    }
+
+    fn on_transfer_paused(&self, _transfer_id: Uuid) {
+        let _ = self.done_tx.send(TransferState::Paused);
     }
 
     fn on_transfer_failed(&self, _transfer_id: Uuid, error: &tensou_core::protocol::TransferError) {
-        let _ = self.done_tx.send(Err(error.clone()));
+        let _ = self.done_tx.send(TransferState::Errored(error.clone()));
     }
 }
 
 async fn wait_for_receiver(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Result<(), tensou_core::protocol::TransferError>>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<TransferState>,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(60), rx.recv())
+    match tokio::time::timeout(Duration::from_secs(60), rx.recv())
         .await
         .map_err(|_| anyhow::anyhow!("Receiver did not finish within 60s"))?
         .ok_or_else(|| anyhow::anyhow!("Receiver signal channel closed"))?
-        .map_err(|e| anyhow::anyhow!("Receiver transfer failed: {e}"))
+    {
+        TransferState::Completed => Ok(()),
+        TransferState::Paused => anyhow::bail!("Receiver transfer paused"),
+        TransferState::Errored(e) => anyhow::bail!("Receiver transfer failed: {e}"),
+    }
 }
 
 fn make_config(dest: &std::path::Path, overwrite: bool) -> Arc<Mutex<Config>> {
@@ -1051,16 +1060,19 @@ async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
         seen: AtomicU64::new(0),
         threshold: 6 * 1024 * 1024,
     });
-    let _ = client.process_chunks(observer, is_paused).await;
+    let sender_state = client.process_chunks(observer, is_paused).await?;
+    assert_eq!(
+        sender_state,
+        TransferState::Paused,
+        "Sender should report Paused after draining in-flight chunks"
+    );
     let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
         .await?
         .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
-    let paused_error =
-        paused_event.expect_err("Paused transfer should signal failure to receiver observer");
     assert_eq!(
-        paused_error,
-        tensou_core::protocol::TransferError::ConnectionLoss,
-        "Pausing should suspend with ConnectionLoss, not cancel"
+        paused_event,
+        TransferState::Paused,
+        "Pausing should suspend with Paused, not cancel"
     );
 
     // Resume with the same transfer id; this is how the GUI resumes a paused transfer.
@@ -1088,12 +1100,13 @@ async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
         "Resumed transfer should not restart with all bytes already done"
     );
 
-    resumed
+    let resumed_state = resumed
         .process_chunks(
             Arc::new(TestObserver {}),
             Arc::new(StdAtomicBool::new(false)),
         )
         .await?;
+    assert_eq!(resumed_state, TransferState::Completed);
     wait_for_receiver(&mut done_rx).await?;
 
     let received_job = dest_dir.path().join("resume_overwrite");
@@ -1161,17 +1174,16 @@ async fn test_pause_during_small_file_stream_is_connection_loss() -> anyhow::Res
         is_paused: is_paused.clone(),
         paused: StdAtomicBool::new(false),
     });
-    let _ = client.process_chunks(observer, is_paused).await;
+    let sender_state = client.process_chunks(observer, is_paused).await?;
+    assert_eq!(sender_state, TransferState::Paused);
 
     let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
         .await?
         .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
-    let paused_error =
-        paused_event.expect_err("Paused transfer should signal failure to receiver observer");
     assert_eq!(
-        paused_error,
-        tensou_core::protocol::TransferError::ConnectionLoss,
-        "Pausing during small files should suspend with ConnectionLoss"
+        paused_event,
+        TransferState::Paused,
+        "Pausing during small files should suspend with Paused"
     );
 
     server_handle.abort();
@@ -1601,8 +1613,7 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
         small_done: AtomicUsize,
         large_before_all_small: AtomicBool,
         small_total: usize,
-        done_tx:
-            tokio::sync::mpsc::UnboundedSender<Result<(), tensou_core::protocol::TransferError>>,
+        done_tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
     }
     impl TransferObserver for SlowSmallObserver {
         fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
@@ -1614,10 +1625,13 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
             }
         }
         fn on_transfer_complete(&self, _id: Uuid) {
-            let _ = self.done_tx.send(Ok(()));
+            let _ = self.done_tx.send(TransferState::Completed);
+        }
+        fn on_transfer_paused(&self, _id: Uuid) {
+            let _ = self.done_tx.send(TransferState::Paused);
         }
         fn on_transfer_failed(&self, _id: Uuid, error: &tensou_core::protocol::TransferError) {
-            let _ = self.done_tx.send(Err(error.clone()));
+            let _ = self.done_tx.send(TransferState::Errored(error.clone()));
         }
     }
 
@@ -1730,11 +1744,11 @@ async fn test_overlap_reconnect_mid_transfer_resumes_byte_perfect() -> anyhow::R
         .process_chunks(drop_obs, Arc::new(AtomicBool::new(false)))
         .await?;
 
-    // Drain the ConnectionLoss notification from the dropped connection, then wait for completion
+    // Drain the failure notification from the dropped connection, then wait for completion
     loop {
         match tokio::time::timeout(Duration::from_secs(15), done_rx.recv()).await? {
-            Some(Ok(())) => break,
-            Some(Err(_)) => continue,
+            Some(TransferState::Completed) => break,
+            Some(_) => continue,
             None => anyhow::bail!("Receiver channel closed before completion"),
         }
     }

@@ -3,6 +3,7 @@ use crate::{
     net::recv::session::Receiver,
     protocol::{
         self, TransferError, TransferMode, TransferObserver, TransferPayload, TransferRequest,
+        TransferState,
     },
 };
 use std::{collections::HashMap, path::Path, sync::Arc};
@@ -117,8 +118,12 @@ impl PendingTransfer {
                     let _ = staging.cleanup();
                     let _ = self.send_stream.write_u8(0).await;
                     let _ = self.send_stream.finish();
-                    self.connection
-                        .close(TransferError::DiskFull.to_code().into(), b"DiskFull");
+                    self.connection.close(
+                        TransferState::Errored(TransferError::DiskFull)
+                            .to_code()
+                            .into(),
+                        b"DiskFull",
+                    );
                     return Err(TransferError::DiskFull.into());
                 }
 
@@ -171,8 +176,12 @@ impl PendingTransfer {
     pub async fn reject(mut self) -> anyhow::Result<()> {
         self.send_stream.write_u8(0).await?;
         self.send_stream.finish()?;
-        self.connection
-            .close(TransferError::Rejected.to_code().into(), b"");
+        self.connection.close(
+            TransferState::Errored(TransferError::Rejected)
+                .to_code()
+                .into(),
+            b"",
+        );
         Ok(())
     }
 }

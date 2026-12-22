@@ -2,7 +2,7 @@ use crate::{
     FileId,
     disk::{ReceiveSession, SmallFilePayload, TransferStaging},
     net::error,
-    protocol::{TransferError, TransferObserver, wire},
+    protocol::{TransferError, TransferObserver, TransferState, wire},
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::io::AsyncReadExt;
@@ -62,10 +62,15 @@ impl Receiver {
         cancel_token: CancellationToken,
         observer: Arc<dyn TransferObserver>,
     ) -> anyhow::Result<()> {
-        let file_count = match recv.read_u64().await {
-            Ok(count) => count,
-            Err(_) => return Ok(()),
-        };
+        let file_count = recv.read_u64().await.map_err(|e| {
+            let err = anyhow::Error::from(e);
+            if error::is_interrupted_stream_error(&err) {
+                anyhow::Error::new(TransferError::ConnectionLoss)
+                    .context(format!("Small-file stream interrupted: {err}"))
+            } else {
+                err
+            }
+        })?;
 
         let tc = crate::transport();
         let mut reader =
@@ -98,8 +103,8 @@ impl Receiver {
         })
         .await??;
 
-        net_res?;
         disk_res?;
+        net_res?;
 
         Ok(())
     }
@@ -134,7 +139,7 @@ impl Receiver {
         })
         .await?;
 
-        connection.close(0u32.into(), b"");
+        connection.close(TransferState::Completed.to_code().into(), b"");
 
         Ok(())
     }
@@ -261,7 +266,7 @@ impl Receiver {
         }
 
         if cancel_token.is_cancelled() {
-            anyhow::bail!("Transfer cancelled");
+            return Err(anyhow::Error::new(TransferError::Cancelled));
         }
 
         if let Some(e) = first_error {

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tensou_core::config::Config;
 use tensou_core::net;
-use tensou_core::protocol::{SenderInfo, TransferError, TransferMode};
+use tensou_core::protocol::{SenderInfo, TransferError, TransferMode, TransferState};
 use tensou_core::util::generate_job_name;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -468,7 +468,9 @@ pub fn setup(
                         )
                         .await
                         {
-                            client.close_with_error(&TransferError::Cancelled);
+                            client.close_with_state(&TransferState::Errored(
+                                TransferError::Cancelled,
+                            ));
                         }
                     });
                 }
@@ -800,23 +802,22 @@ fn send_file_background(
                     target_dir: local_dir,
                 });
 
-                let pause_flag = is_paused.clone();
                 match client.process_chunks(observer, is_paused).await {
-                    Ok(()) => {
+                    Ok(TransferState::Completed) => {
                         let _ = tx_clone.send(GuiEvent::TransferFinished {
                             transfer_id: transfer_id.to_string(),
                         });
                     }
-                    Err(_) if client.cancel_token.is_cancelled() => {
-                        // Intentional pause or cancel — send.rs already closed
-                        // the connection with the appropriate reason ("Paused" or
-                        // "Cancelled"). Report the pause only after all in-flight
-                        // chunks have finished sending.
-                        if pause_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            let _ = tx_clone.send(GuiEvent::TransferPaused {
-                                transfer_id: transfer_id.to_string(),
-                            });
-                        }
+                    Ok(TransferState::Paused) => {
+                        let _ = tx_clone.send(GuiEvent::TransferPaused {
+                            transfer_id: transfer_id.to_string(),
+                        });
+                    }
+                    Ok(TransferState::Errored(error)) => {
+                        let _ = tx_clone.send(GuiEvent::TransferFailed {
+                            transfer_id: transfer_id.to_string(),
+                            error,
+                        });
                     }
                     Err(e) => {
                         let error = net::classify_transfer_error(&e);

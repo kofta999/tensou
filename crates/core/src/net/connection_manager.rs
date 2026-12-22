@@ -92,8 +92,8 @@ impl ConnectionManager {
         self.connection.close(code.into(), reason);
     }
 
-    pub async fn wait_until_closed(&self) {
-        self.connection.closed().await;
+    pub async fn wait_until_closed(&self) -> quinn::ConnectionError {
+        self.connection.closed().await
     }
 
     pub fn connection(&self) -> quinn::Connection {

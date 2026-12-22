@@ -102,7 +102,6 @@ impl ReceiveSessionInner {
                             let size = packet.bytes.len() as u64;
 
                             if !self.write_chunk_internal(&packet).await? {
-                                self.cancel_token.cancel();
                                 anyhow::bail!("Chunk integrity check failed — retry the transfer");
                             } else {
                                 chunks_since_save += 1;

@@ -1,4 +1,4 @@
-use crate::protocol::TransferError;
+use crate::protocol::{TransferError, TransferState};
 use std::time::Duration;
 
 fn as_quinn_connection_error<'a>(
@@ -30,9 +30,9 @@ fn as_quinn_connection_error<'a>(
     None
 }
 
-fn transfer_error_from_application_close(app_close: &quinn::ApplicationClose) -> TransferError {
+fn transfer_state_from_application_close(app_close: &quinn::ApplicationClose) -> TransferState {
     let code = u64::from(app_close.error_code) as u32;
-    TransferError::from_code(code).unwrap_or(TransferError::ConnectionLoss)
+    TransferState::from_code(code).unwrap_or(TransferState::Errored(TransferError::ConnectionLoss))
 }
 
 /// Returns whether an error came from a chunk stream being truncated or
@@ -78,24 +78,24 @@ pub(crate) fn is_interrupted_stream_error(err: &anyhow::Error) -> bool {
     })
 }
 
-pub fn classify_transfer_error(err: &anyhow::Error) -> TransferError {
+pub fn classify_transfer_state(err: &anyhow::Error) -> TransferState {
     for cause in err.chain() {
         // Preserve already-typed transfer errors.
         if let Some(te) = cause.downcast_ref::<TransferError>() {
-            return te.clone();
+            return TransferState::Errored(te.clone());
         }
 
         if let Some(ce) = as_quinn_connection_error(cause) {
             match ce {
                 quinn::ConnectionError::ApplicationClosed(app_close) => {
-                    return transfer_error_from_application_close(app_close);
+                    return transfer_state_from_application_close(app_close);
                 }
                 quinn::ConnectionError::TimedOut
                 | quinn::ConnectionError::Reset
                 | quinn::ConnectionError::TransportError(_)
                 | quinn::ConnectionError::LocallyClosed
                 | quinn::ConnectionError::ConnectionClosed(_) => {
-                    return TransferError::ConnectionLoss;
+                    return TransferState::Errored(TransferError::ConnectionLoss);
                 }
                 // Preserve the old behavior for these: not classified as
                 // a retryable connection loss.
@@ -114,34 +114,60 @@ pub fn classify_transfer_error(err: &anyhow::Error) -> TransferError {
                     | std::io::ErrorKind::TimedOut
             )
         {
-            return TransferError::ConnectionLoss;
+            return TransferState::Errored(TransferError::ConnectionLoss);
         }
     }
 
-    TransferError::Other(err.to_string())
+    TransferState::Errored(TransferError::Other(err.to_string()))
 }
 
-pub async fn resolve_transfer_failure(
+/// Legacy error-only classification, for callers that still only surface a
+/// [`TransferError`]. Non-error states fall back to `ConnectionLoss`.
+pub fn classify_transfer_error(err: &anyhow::Error) -> TransferError {
+    match classify_transfer_state(err) {
+        TransferState::Errored(error) => error,
+        TransferState::Paused | TransferState::Completed => TransferError::ConnectionLoss,
+    }
+}
+
+/// Resolves how a locally failed receive session ended, consulting the peer's
+/// application close code when the failure itself was a transport loss.
+pub async fn resolve_transfer_state(
     connection: &quinn::Connection,
     err: &anyhow::Error,
     grace: Duration,
-) -> TransferError {
-    let fallback = classify_transfer_error(err);
+) -> TransferState {
+    // A peer reporting `Completed` while local processing failed is a protocol
+    // inconsistency, not a success. Treat it like a connection interruption.
+    let fallback = match classify_transfer_state(err) {
+        TransferState::Completed => TransferState::Errored(TransferError::ConnectionLoss),
+        state => state,
+    };
 
     // Only transport failures need the peer's close frame to refine the reason.
-    // For local errors (disk full, etc.), close immediately so the peer learns why.
-    if !matches!(fallback, TransferError::ConnectionLoss) {
-        connection.close(fallback.to_code().into(), b"");
+    // For local errors (disk full, cancellation, etc.), close immediately so
+    // the peer learns why.
+    if !matches!(
+        fallback,
+        TransferState::Errored(TransferError::ConnectionLoss)
+    ) {
+        if matches!(fallback, TransferState::Errored(_)) {
+            connection.close(fallback.to_code().into(), b"");
+        }
         return fallback;
     }
 
     match tokio::time::timeout(grace, connection.closed()).await {
-        Ok(closed) => match closed {
-            quinn::ConnectionError::ApplicationClosed(app_close) => {
-                transfer_error_from_application_close(&app_close)
+        Ok(quinn::ConnectionError::ApplicationClosed(app_close)) => {
+            match TransferState::from_code(u64::from(app_close.error_code) as u32) {
+                Some(TransferState::Paused) => TransferState::Paused,
+                Some(TransferState::Errored(error)) => TransferState::Errored(error),
+                Some(TransferState::Completed) | None => {
+                    TransferState::Errored(TransferError::ConnectionLoss)
+                }
             }
-            _ => TransferError::ConnectionLoss,
-        },
+        }
+        Ok(_) => TransferState::Errored(TransferError::ConnectionLoss),
         Err(_) => {
             connection.close(fallback.to_code().into(), b"");
             fallback
@@ -161,14 +187,62 @@ mod tests {
         }
     }
 
-    fn classified(code: u32) -> TransferError {
-        classify_transfer_error(&anyhow::Error::from(
+    fn classified_state(code: u32) -> TransferState {
+        classify_transfer_state(&anyhow::Error::from(
             quinn::ConnectionError::ApplicationClosed(application_closed(code)),
         ))
     }
 
     #[test]
-    fn application_close_codes_map_to_transfer_errors() {
+    fn transfer_state_codes_round_trip() {
+        let cases = [
+            (TransferState::Completed, 0),
+            (TransferState::Errored(TransferError::Cancelled), 1),
+            (TransferState::Errored(TransferError::ConnectionLoss), 2),
+            (TransferState::Errored(TransferError::Rejected), 3),
+            (
+                TransferState::Errored(TransferError::Other("Transfer failed".to_string())),
+                4,
+            ),
+            (TransferState::Errored(TransferError::DiskFull), 5),
+            (TransferState::Paused, 6),
+        ];
+
+        for (state, code) in cases {
+            assert_eq!(state.to_code(), code, "{state:?}");
+            assert_eq!(TransferState::from_code(code), Some(state));
+        }
+        assert_eq!(TransferState::from_code(99), None);
+    }
+
+    #[test]
+    fn application_close_codes_map_to_transfer_states() {
+        let cases = [
+            (0, TransferState::Completed),
+            (1, TransferState::Errored(TransferError::Cancelled)),
+            (2, TransferState::Errored(TransferError::ConnectionLoss)),
+            (3, TransferState::Errored(TransferError::Rejected)),
+            (
+                4,
+                TransferState::Errored(TransferError::Other("Transfer failed".to_string())),
+            ),
+            (5, TransferState::Errored(TransferError::DiskFull)),
+            (6, TransferState::Paused),
+            (99, TransferState::Errored(TransferError::ConnectionLoss)),
+        ];
+
+        for (code, expected) in cases {
+            assert_eq!(classified_state(code), expected, "close code {code}");
+        }
+    }
+
+    #[test]
+    fn application_close_codes_map_to_legacy_errors() {
+        let error_for = |code| {
+            classify_transfer_error(&anyhow::Error::from(
+                quinn::ConnectionError::ApplicationClosed(application_closed(code)),
+            ))
+        };
         let cases = [
             (0, TransferError::ConnectionLoss),
             (1, TransferError::Cancelled),
@@ -176,11 +250,12 @@ mod tests {
             (3, TransferError::Rejected),
             (4, TransferError::Other("Transfer failed".to_string())),
             (5, TransferError::DiskFull),
+            (6, TransferError::ConnectionLoss),
             (99, TransferError::ConnectionLoss),
         ];
 
         for (code, expected) in cases {
-            assert_eq!(classified(code), expected, "close code {code}");
+            assert_eq!(error_for(code), expected, "close code {code}");
         }
     }
 
@@ -190,20 +265,35 @@ mod tests {
             quinn::ConnectionError::ApplicationClosed(application_closed(1)),
         )
         .into();
-        assert_eq!(classify_transfer_error(&err), TransferError::Cancelled);
+        assert_eq!(
+            classify_transfer_state(&err),
+            TransferState::Errored(TransferError::Cancelled)
+        );
 
         let err: anyhow::Error =
             quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(
                 quinn::ConnectionError::ApplicationClosed(application_closed(3)),
             ))
             .into();
-        assert_eq!(classify_transfer_error(&err), TransferError::Rejected);
+        assert_eq!(
+            classify_transfer_state(&err),
+            TransferState::Errored(TransferError::Rejected)
+        );
 
         let err: anyhow::Error = quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(
             quinn::ConnectionError::ApplicationClosed(application_closed(5)),
         ))
         .into();
-        assert_eq!(classify_transfer_error(&err), TransferError::DiskFull);
+        assert_eq!(
+            classify_transfer_state(&err),
+            TransferState::Errored(TransferError::DiskFull)
+        );
+
+        let err: anyhow::Error = quinn::ReadError::ConnectionLost(
+            quinn::ConnectionError::ApplicationClosed(application_closed(6)),
+        )
+        .into();
+        assert_eq!(classify_transfer_state(&err), TransferState::Paused);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use crate::{
     ChunkIndex, FileId,
     disk::{SendSession, SmallFileSendTask},
-    net::{classify_transfer_error, connection_manager::ConnectionManager},
+    net::{classify_transfer_state, connection_manager::ConnectionManager},
     protocol::{
         self, Manifest, Metadata, SenderInfo, State, TransferError, TransferObserver,
-        TransferPayload, TransferRequest, wire,
+        TransferPayload, TransferRequest, TransferState, wire,
     },
 };
 use std::{
@@ -182,12 +182,23 @@ impl Sender {
         self.connection_manager.connection()
     }
 
-    pub fn close_with_error(&self, err: &protocol::TransferError) {
-        self.connection_manager.close_with(err.to_code(), b"");
+    pub fn close_with_state(&self, state: &TransferState) {
+        self.connection_manager.close_with(state.to_code(), b"");
     }
 
     pub fn close_successfully(&self) {
-        self.connection_manager.close_with(0, b"");
+        self.connection_manager
+            .close_with(TransferState::Completed.to_code(), b"");
+    }
+
+    fn interrupted_state(is_paused: &Arc<AtomicBool>) -> TransferState {
+        if is_paused.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!("Sender: transfer paused");
+            TransferState::Paused
+        } else {
+            tracing::info!("Sender: transfer cancelled");
+            TransferState::Errored(TransferError::Cancelled)
+        }
     }
 
     async fn transfer_once(
@@ -228,52 +239,53 @@ impl Sender {
     }
 
     /// Outer loop: stream chunks, reconnect on connection loss, re-derive remaining work.
+    ///
+    /// Returns the terminal [`TransferState`] for pause, cancellation, and
+    /// receiver-reported completion. Local failures are returned as errors.
     pub async fn process_chunks(
         &mut self,
         observer: Arc<dyn TransferObserver>,
         is_paused: Arc<AtomicBool>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TransferState> {
         tracing::info!("Sender: starting process_chunks loop");
         loop {
             tracing::info!("Sender: starting concurrent small + large transfer");
 
             match self.transfer_once(&observer, &is_paused).await {
                 Ok(()) if self.cancel_token.is_cancelled() => {
-                    // The transfer can finish its in-flight work between the
-                    // user pressing pause and the cancellation being observed
-                    // (for example when there are no large chunks left). Close
-                    // with the correct reason instead of reporting success.
-                    let err = if is_paused.load(std::sync::atomic::Ordering::Relaxed) {
-                        tracing::info!("Sender: transfer paused");
-                        protocol::TransferError::ConnectionLoss
-                    } else {
-                        tracing::info!("Sender: transfer cancelled");
-                        protocol::TransferError::Cancelled
-                    };
-                    self.close_with_error(&err);
-                    anyhow::bail!("Transfer cancelled or paused");
+                    let state = Self::interrupted_state(&is_paused);
+                    self.close_with_state(&state);
+                    return Ok(state);
                 }
                 Ok(()) => {
                     tracing::info!("Sender: stream_chunks completed successfully, breaking loop");
                     break;
                 }
                 Err(e) if self.cancel_token.is_cancelled() => {
-                    let err = if is_paused.load(std::sync::atomic::Ordering::Relaxed) {
-                        tracing::info!("Sender: transfer paused (connection loss)");
-                        protocol::TransferError::ConnectionLoss
-                    } else {
-                        tracing::info!("Sender: transfer cancelled");
-                        protocol::TransferError::Cancelled
-                    };
-                    self.close_with_error(&err);
-                    return Err(e);
+                    tracing::debug!("Sender: interrupted by cancellation: {e:?}");
+                    let state = Self::interrupted_state(&is_paused);
+                    self.close_with_state(&state);
+                    return Ok(state);
                 }
-                Err(e) if matches!(classify_transfer_error(&e), TransferError::ConnectionLoss) => {
+                Err(e)
+                    if matches!(
+                        classify_transfer_state(&e),
+                        TransferState::Errored(TransferError::ConnectionLoss)
+                            | TransferState::Completed
+                    ) =>
+                {
                     tracing::warn!(
                         "Sender: connection error encountered: {:?}. Attempting reconnect...",
                         e
                     );
-                    self.reconnect_and_resync(&observer).await?;
+                    if let Err(reconnect_err) = self.reconnect_and_resync(&observer).await {
+                        if self.cancel_token.is_cancelled() {
+                            let state = Self::interrupted_state(&is_paused);
+                            self.close_with_state(&state);
+                            return Ok(state);
+                        }
+                        return Err(reconnect_err);
+                    }
                 }
                 Err(e) => {
                     tracing::error!("Sender: fatal error in stream_chunks: {:?}", e);
@@ -282,10 +294,18 @@ impl Sender {
             }
         }
 
-        tracing::info!("Sender: closing connection gracefully");
-        self.connection_manager.wait_until_closed().await;
-        tracing::info!("Sender: process_chunks finished successfully");
-        Ok(())
+        tracing::info!("Sender: waiting for receiver to close the connection");
+        let close_reason = self.connection_manager.wait_until_closed().await;
+        let state = match close_reason {
+            quinn::ConnectionError::ApplicationClosed(app_close) => {
+                let code = u64::from(app_close.error_code) as u32;
+                TransferState::from_code(code)
+                    .unwrap_or(TransferState::Errored(TransferError::ConnectionLoss))
+            }
+            _ => TransferState::Errored(TransferError::ConnectionLoss),
+        };
+        tracing::info!("Sender: process_chunks finished with state {state:?}");
+        Ok(state)
     }
 
     async fn open_small_stream(

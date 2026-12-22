@@ -228,6 +228,48 @@ impl From<&crate::config::Config> for SenderInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferState {
+    Completed,
+    Paused,
+    Errored(TransferError),
+}
+
+impl From<TransferError> for TransferState {
+    fn from(value: TransferError) -> Self {
+        Self::Errored(value)
+    }
+}
+
+impl TransferState {
+    pub fn to_code(&self) -> u32 {
+        match self {
+            Self::Completed => 0,
+            Self::Errored(TransferError::Cancelled) => 1,
+            Self::Errored(TransferError::ConnectionLoss) => 2,
+            Self::Errored(TransferError::Rejected) => 3,
+            Self::Errored(TransferError::Other(_)) => 4,
+            Self::Errored(TransferError::DiskFull) => 5,
+            Self::Paused => 6,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Completed),
+            1 => Some(Self::Errored(TransferError::Cancelled)),
+            2 => Some(Self::Errored(TransferError::ConnectionLoss)),
+            3 => Some(Self::Errored(TransferError::Rejected)),
+            4 => Some(Self::Errored(TransferError::Other(
+                "Transfer failed".to_string(),
+            ))),
+            5 => Some(Self::Errored(TransferError::DiskFull)),
+            6 => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransferError {
     Cancelled,
@@ -235,29 +277,6 @@ pub enum TransferError {
     ConnectionLoss,
     DiskFull,
     Other(String),
-}
-
-impl TransferError {
-    pub fn to_code(&self) -> u32 {
-        match self {
-            Self::Cancelled => 1,
-            Self::ConnectionLoss => 2,
-            Self::Rejected => 3,
-            Self::Other(_) => 4,
-            Self::DiskFull => 5,
-        }
-    }
-
-    pub fn from_code(code: u32) -> Option<Self> {
-        match code {
-            1 => Some(Self::Cancelled),
-            2 => Some(Self::ConnectionLoss),
-            3 => Some(Self::Rejected),
-            4 => Some(Self::Other("Transfer failed".to_string())),
-            5 => Some(Self::DiskFull),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Display for TransferError {
@@ -290,6 +309,7 @@ pub trait TransferObserver: Send + Sync {
     }
     fn on_chunk_transferred(&self, _transfer_id: Uuid, _bytes: u64) {}
     fn on_transfer_complete(&self, _transfer_id: Uuid) {}
+    fn on_transfer_paused(&self, _transfer_id: Uuid) {}
     fn on_transfer_failed(&self, _transfer_id: Uuid, _error: &TransferError) {}
     fn on_file_complete(&self, _transfer_id: Uuid, _file_name: &str) {}
     /// Called when a text/clipboard sharing event is received and accepted.

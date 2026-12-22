@@ -8,7 +8,9 @@ use crate::{
             session::Receiver,
         },
     },
-    protocol::{TransferConsentHandler, TransferError, TransferObserver, TransferRequest},
+    protocol::{
+        TransferConsentHandler, TransferError, TransferObserver, TransferRequest, TransferState,
+    },
 };
 use mdns_sd::ServiceDaemon;
 use quinn::{Endpoint, ServerConfig, TransportConfig};
@@ -46,6 +48,18 @@ impl ConsentRegistry {
 
     fn remove(&self, transfer_id: Uuid) {
         self.transfer_ids.lock().unwrap().remove(&transfer_id);
+    }
+}
+
+fn notify_transfer_outcome(
+    observer: &Arc<dyn TransferObserver>,
+    transfer_id: Uuid,
+    state: TransferState,
+) {
+    match state {
+        TransferState::Completed => observer.on_transfer_complete(transfer_id),
+        TransferState::Paused => observer.on_transfer_paused(transfer_id),
+        TransferState::Errored(error) => observer.on_transfer_failed(transfer_id, &error),
     }
 }
 
@@ -215,24 +229,25 @@ impl ReceiverDaemon {
 
         tokio::select! {
             _ = user_cancel_token.cancelled() => {
-                connection.close(TransferError::Cancelled.to_code().into(), b"");
-                observer.on_transfer_failed(transfer_id, &TransferError::Cancelled);
+                let state = TransferState::Errored(TransferError::Cancelled);
+                connection.close(state.to_code().into(), b"");
+                notify_transfer_outcome(observer, transfer_id, state);
                 false
             }
 
             res = receiver.process_chunks(work_cancel_token.clone(), observer) => {
                 match res {
                     Ok(_) => {
-                        observer.on_transfer_complete(transfer_id);
+                        notify_transfer_outcome(observer, transfer_id, TransferState::Completed);
                         true
                     }
                     Err(e) => {
                         tracing::error!("Transfer chunk processing error: {e}");
-                        let classification = error::resolve_transfer_failure(
+                        let state = error::resolve_transfer_state(
                             connection,
                             &e,
                             Duration::from_millis(crate::transport().connection_closed_check_timeout_ms)).await;
-                        observer.on_transfer_failed(transfer_id, &classification);
+                        notify_transfer_outcome(observer, transfer_id, state);
                         false
                     }
                 }
@@ -257,8 +272,8 @@ impl ReceiverDaemon {
         // user_cancel_token: given to the GUI/observer — only cancelled by the user explicitly.
         let user_cancel_token = parent_cancel_token.child_token();
         // work_cancel_token: child of user_cancel_token, passed into disk writers.
-        // Internal failures (hash mismatch etc.) cancel this without affecting user_cancel_token,
-        // so the outer select! can't be fooled into thinking the user cancelled.
+        // TODO: theres not point of it if this works It is cancelled only by user cancellation; internal failures surface as
+        // typed errors instead of cancelling the shared token.
         let work_cancel_token = user_cancel_token.child_token();
         let config_clone = self.config.clone();
 
@@ -324,7 +339,7 @@ impl ReceiverDaemon {
                         consented_transfers.remove(transfer_id);
                     }
                     Err(e) => {
-                        let classification = error::resolve_transfer_failure(
+                        let state = error::resolve_transfer_state(
                             &connection,
                             &e,
                             Duration::from_millis(
@@ -332,7 +347,7 @@ impl ReceiverDaemon {
                             ),
                         )
                         .await;
-                        observer_clone.on_transfer_failed(transfer_id, &classification);
+                        notify_transfer_outcome(&observer_clone, transfer_id, state);
                         consented_transfers.remove(transfer_id);
                     }
                 }

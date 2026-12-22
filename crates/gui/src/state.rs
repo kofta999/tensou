@@ -264,6 +264,12 @@ impl TransferObserver for GuiTransferObserver {
         });
     }
 
+    fn on_transfer_paused(&self, transfer_id: Uuid) {
+        let _ = self.tx.send(GuiEvent::TransferPaused {
+            transfer_id: transfer_id.to_string(),
+        });
+    }
+
     fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
         let _ = self.tx.send(GuiEvent::TransferFailed {
             transfer_id: transfer_id.to_string(),
