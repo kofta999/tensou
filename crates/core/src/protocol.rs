@@ -376,7 +376,13 @@ mod tests {
             small_files: vec![],
         };
 
-        let result = manifest::parse(manifest, staging_dir.path(), TransferMode::Unique, false);
+        let result = manifest::parse(
+            manifest,
+            staging_dir.path(),
+            TransferMode::Unique,
+            false,
+            None,
+        );
         assert!(result.is_err(), "Path traversal should be rejected");
     }
 
@@ -417,8 +423,14 @@ mod tests {
             small_files: vec![],
         };
 
-        let (instructions, _staging, _) =
-            manifest::parse(manifest, downloads_dir.path(), TransferMode::Unique, false).unwrap();
+        let (instructions, _staging, _, _) = manifest::parse(
+            manifest,
+            downloads_dir.path(),
+            TransferMode::Unique,
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(instructions.len(), 2);
 
         // Check that paths are correctly updated to unique names
@@ -427,5 +439,53 @@ mod tests {
             instructions[1].metadata.relative_path,
             "MyPhotos (1)/pic1.jpg"
         );
+    }
+
+    #[test]
+    fn manifest_parse_resume_reuses_unique_target_mapping() {
+        let downloads_dir = tempdir().unwrap();
+
+        // Simulate an existing folder plus the in-progress unique folder from attempt 1.
+        std::fs::create_dir(downloads_dir.path().join("webcache")).unwrap();
+        std::fs::create_dir(downloads_dir.path().join("webcache (1)")).unwrap();
+
+        let manifest = Manifest {
+            job_name: "webcache".into(),
+            top_level_targets: vec!["webcache".into()],
+            large_files: vec![Metadata {
+                file_id: 0,
+                relative_path: "webcache/data.bin".into(),
+                size: 5,
+                chunk_size: 4,
+                modified: 0,
+            }],
+            small_files: vec![],
+        };
+
+        let (_, _, _, first_mappings) = manifest::parse(
+            manifest.clone(),
+            downloads_dir.path(),
+            TransferMode::Unique,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first_mappings.get("webcache").map(String::as_str), Some("webcache (2)"));
+
+        // Resuming with the cached mapping from attempt 1 must stay in "webcache (1)".
+        let mut cached = std::collections::HashMap::new();
+        cached.insert("webcache".to_string(), "webcache (1)".to_string());
+        let (instructions, staging, _, resumed_mappings) = manifest::parse(
+            manifest,
+            downloads_dir.path(),
+            TransferMode::Unique,
+            true,
+            Some(cached.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(resumed_mappings, cached);
+        assert_eq!(instructions[0].metadata.relative_path, "webcache (1)/data.bin");
+        assert_eq!(staging.top_level_prefix.as_deref(), Some("webcache (1)"));
     }
 }

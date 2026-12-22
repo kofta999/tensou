@@ -67,6 +67,7 @@ impl PendingTransfer {
         cancel_token: CancellationToken,
         mode: TransferMode,
         is_resume: bool,
+        existing_unique_mappings: Option<HashMap<String, String>>,
     ) -> anyhow::Result<AcceptResult> {
         match self.request.payload {
             TransferPayload::Files(manifest) => {
@@ -76,9 +77,15 @@ impl PendingTransfer {
                 let small_full_size: u64 = small_sizes.iter().sum();
 
                 let target_dir_clone = target_dir.to_path_buf();
-                let (instructions, staging, small_files_state) =
+                let (instructions, staging, small_files_state, unique_mappings) =
                     tokio::task::spawn_blocking(move || {
-                        protocol::manifest::parse(manifest, &target_dir_clone, mode, is_resume)
+                        protocol::manifest::parse(
+                            manifest,
+                            &target_dir_clone,
+                            mode,
+                            is_resume,
+                            existing_unique_mappings,
+                        )
                     })
                     .await??;
 
@@ -158,6 +165,7 @@ impl PendingTransfer {
                     staging: staging.clone(),
                     total_files,
                     files_done,
+                    unique_mappings,
                 }))
             }
             TransferPayload::Text(content) => {

@@ -109,9 +109,16 @@ pub fn parse(
     downloads_dir: &Path,
     transfer_mode: TransferMode,
     is_resume: bool,
-) -> anyhow::Result<(Vec<JobInstruction>, Arc<TransferStaging>, State)> {
+    existing_unique_mappings: Option<HashMap<String, String>>,
+) -> anyhow::Result<(
+    Vec<JobInstruction>,
+    Arc<TransferStaging>,
+    State,
+    HashMap<String, String>,
+)> {
     let mut instructions = Vec::new();
-    let unique_mappings = get_unique_paths(&manifest, downloads_dir, transfer_mode);
+    let unique_mappings = existing_unique_mappings
+        .unwrap_or_else(|| get_unique_paths(&manifest, downloads_dir, transfer_mode));
     let top_level_prefix = get_top_level_prefix(&manifest, &unique_mappings);
     let mut small_files_state = BitVec::<u8, Lsb0>::with_capacity(manifest.small_files.len());
 
@@ -276,7 +283,7 @@ pub fn parse(
         }
     }
 
-    Ok((instructions, staging, State(small_files_state)))
+    Ok((instructions, staging, State(small_files_state), unique_mappings))
 }
 
 pub type SendSessionMap = HashMap<FileId, Arc<SendSession>>;

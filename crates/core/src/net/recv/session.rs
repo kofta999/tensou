@@ -19,6 +19,7 @@ pub struct Receiver {
     pub(super) staging: Arc<TransferStaging>,
     pub(super) total_files: u64,
     pub(super) files_done: u64,
+    pub(super) unique_mappings: HashMap<String, String>,
 }
 
 impl Receiver {

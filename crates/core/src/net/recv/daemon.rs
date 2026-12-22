@@ -16,7 +16,7 @@ use mdns_sd::ServiceDaemon;
 use quinn::{Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
@@ -35,6 +35,7 @@ pub struct ReceiverDaemon {
 #[derive(Default)]
 struct ConsentRegistry {
     transfer_ids: Mutex<HashSet<Uuid>>,
+    unique_mappings: Mutex<HashMap<Uuid, HashMap<String, String>>>,
 }
 
 impl ConsentRegistry {
@@ -46,8 +47,24 @@ impl ConsentRegistry {
         self.transfer_ids.lock().unwrap().insert(transfer_id);
     }
 
+    fn get_unique_mappings(&self, transfer_id: Uuid) -> Option<HashMap<String, String>> {
+        self.unique_mappings
+            .lock()
+            .unwrap()
+            .get(&transfer_id)
+            .cloned()
+    }
+
+    fn set_unique_mappings(&self, transfer_id: Uuid, mappings: HashMap<String, String>) {
+        self.unique_mappings
+            .lock()
+            .unwrap()
+            .insert(transfer_id, mappings);
+    }
+
     fn remove(&self, transfer_id: Uuid) {
         self.transfer_ids.lock().unwrap().remove(&transfer_id);
+        self.unique_mappings.lock().unwrap().remove(&transfer_id);
     }
 }
 
@@ -293,6 +310,7 @@ impl ReceiverDaemon {
                 };
                 let transfer_id = pending.request.transfer_id;
 
+                let existing_unique_mappings = consented_transfers.get_unique_mappings(transfer_id);
                 consented_transfers.insert(transfer_id);
 
                 match pending
@@ -303,10 +321,13 @@ impl ReceiverDaemon {
                         work_cancel_token.clone(),
                         mode,
                         is_resume,
+                        existing_unique_mappings,
                     )
                     .await
                 {
-                    Ok(AcceptResult::File(receiver)) => {
+                    Ok(AcceptResult::File(mut receiver)) => {
+                        let mappings = std::mem::take(&mut receiver.unique_mappings);
+                        consented_transfers.set_unique_mappings(transfer_id, mappings);
                         let completed = Self::run_receive_session(
                             &observer,
                             receiver,
