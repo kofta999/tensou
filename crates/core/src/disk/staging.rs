@@ -46,6 +46,14 @@ impl TransferStaging {
             .with_added_extension("part")
     }
 
+    /// Resolve where an incomplete small file should be staged before being
+    /// atomically renamed into the final destination.
+    pub fn small_file_temp_path(&self, relative_path: &str) -> PathBuf {
+        self.staging_dir
+            .join(self.get_staging_relative_path(relative_path))
+            .with_added_extension("tmp")
+    }
+
     /// Resolve where a transfer state file should go (e.g. `.tensou/subfolder/file.state`)
     pub fn state_path(&self, relative_path: &str) -> PathBuf {
         self.staging_dir

@@ -16,16 +16,17 @@ use std::{
     },
     time::Instant,
 };
+use tensou_core::protocol::TransferState;
 use tensou_core::{
     config::Config,
     net::ReceiverDaemon,
-    protocol::{SenderInfo, TransferConsentHandler, TransferError, TransferMode, TransferObserver},
+    protocol::{SenderInfo, TransferConsentHandler, TransferMode, TransferObserver},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub struct ReceiveOptions {
-    pub port: u16,
+    pub port: Option<u16>,
     pub output_path: Option<PathBuf>,
     pub mode: Option<TransferMode>,
     pub auto_accept: bool,
@@ -81,6 +82,7 @@ impl TransferObserver for CliReceiveTransfer {
         bytes_done: u64,
         job_name: &str,
         total_files: u64,
+        files_done: u64,
         _cancel_token: CancellationToken,
     ) {
         // Only one active transfer bar at a time on the receiver. Clear any
@@ -95,7 +97,7 @@ impl TransferObserver for CliReceiveTransfer {
             job_name: job_name.to_string(),
             pb,
             files_total: total_files,
-            files_done: 0,
+            files_done,
         };
         entry.update_message();
         entry.pb.set_position(bytes_done);
@@ -119,18 +121,13 @@ impl TransferObserver for CliReceiveTransfer {
         }
     }
 
-    fn on_transfer_complete(&self, transfer_id: Uuid) {
+    fn on_transfer_finished(&self, transfer_id: Uuid, state: TransferState) {
         if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
-            // finish_and_clear removes the bar entirely so it doesn't linger
-            // and look like a duplicate bar next to the next transfer.
             entry.pb.finish_and_clear();
-        }
-    }
 
-    fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
-        if let Some(entry) = self.active.lock().unwrap().remove(&transfer_id) {
-            entry.pb.finish_and_clear();
-            anstream::println!("{}", style_text(RED, format!("Failed: {}", error)));
+            if let TransferState::Errored(error) = state {
+                anstream::println!("{}", style_text(RED, format!("Failed: {}", error)));
+            }
         }
     }
 }
@@ -162,8 +159,13 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         cancel_clone.cancel();
     });
 
-    let mut config = Config::load_or_create();
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), options.port);
+    let mut config = Config::load_or_create()?;
+
+    if let Some(port) = options.port {
+        config.listen_port = port;
+    }
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), config.listen_port);
     options.apply_transport(&mut config);
 
     if let Some(path) = options.output_path {
@@ -175,6 +177,9 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
         config.transfer_mode = m;
     }
 
+    // CLI auto-accept must be opted into per invocation, even if config enables it.
+    config.auto_accept = options.auto_accept;
+
     if let Some(name) = options.transfer.name {
         config.display_name = name;
     }
@@ -182,22 +187,22 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
     tensou_core::init_transport(config.transport_config.clone());
 
     let target_path = config.target_dir.clone();
-    let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config)))?;
+    let daemon = ReceiverDaemon::new(bind_addr, Arc::new(Mutex::new(config.clone())))?;
 
     let observer = CliReceiveTransfer::new();
     let files_completed = observer.files_completed.clone();
     let start = observer.start;
 
     greet::receiver::setup(
-        options.auto_accept,
+        config.auto_accept,
         &target_path.to_string_lossy(),
         daemon.local_addr()?.port(),
     );
 
     tracing::info!(
-        port = options.port,
+        port = config.listen_port,
         target_dir = ?target_path,
-        auto_accept = options.auto_accept,
+        auto_accept = config.auto_accept,
         "Receiver started"
     );
 
@@ -206,7 +211,7 @@ pub async fn run(options: ReceiveOptions) -> anyhow::Result<()> {
     daemon
         .run(
             Arc::new(CliConsent {
-                auto_accept: options.auto_accept,
+                auto_accept: config.auto_accept,
             }),
             Arc::new(observer),
             cancel_token,

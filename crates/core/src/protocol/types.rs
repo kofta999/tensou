@@ -90,6 +90,19 @@ impl Metadata {
             self.chunk_size
         }
     }
+
+    /// Returns the expected payload length for a valid chunk index, or `None`
+    /// if the chunk size is zero or the index is out of range.
+    pub fn expected_chunk_size(&self, index: u64) -> Option<u64> {
+        if self.chunk_size == 0 {
+            return None;
+        }
+        let total_chunks = self.size.div_ceil(self.chunk_size);
+        if index >= total_chunks {
+            return None;
+        }
+        Some(self.get_chunk_size(index))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -154,6 +167,19 @@ impl JobInstruction {
                     u64::from_le_bytes(bytes[8..STATE_HEADER_LEN].try_into().unwrap());
 
                 if saved_size == self.metadata.size && saved_modified == self.metadata.modified {
+                    // Without the partial file, chunks marked done in the state
+                    // would be skipped and leave holes in the preallocated file.
+                    let part_file_path = state_file_path.with_extension("part");
+                    if !part_file_path.exists() {
+                        tracing::warn!(
+                            "Discarding state {:?}: partial file {:?} is missing",
+                            state_file_path,
+                            part_file_path
+                        );
+                        let _ = fs::remove_file(state_file_path);
+                        return Ok(());
+                    }
+
                     let mut bitvec: BitVec<u8, Lsb0> =
                         BitVec::from_vec(bytes[STATE_HEADER_LEN..].to_vec());
                     let expected_len = self.state.0.len();
@@ -215,6 +241,48 @@ impl From<&crate::config::Config> for SenderInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferState {
+    Completed,
+    Paused,
+    Errored(TransferError),
+}
+
+impl From<TransferError> for TransferState {
+    fn from(value: TransferError) -> Self {
+        Self::Errored(value)
+    }
+}
+
+impl TransferState {
+    pub fn to_code(&self) -> u32 {
+        match self {
+            Self::Completed => 0,
+            Self::Errored(TransferError::Cancelled) => 1,
+            Self::Errored(TransferError::ConnectionLoss) => 2,
+            Self::Errored(TransferError::Rejected) => 3,
+            Self::Errored(TransferError::Other(_)) => 4,
+            Self::Errored(TransferError::DiskFull) => 5,
+            Self::Paused => 6,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Completed),
+            1 => Some(Self::Errored(TransferError::Cancelled)),
+            2 => Some(Self::Errored(TransferError::ConnectionLoss)),
+            3 => Some(Self::Errored(TransferError::Rejected)),
+            4 => Some(Self::Errored(TransferError::Other(
+                "Transfer failed".to_string(),
+            ))),
+            5 => Some(Self::Errored(TransferError::DiskFull)),
+            6 => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransferError {
     Cancelled,
@@ -222,29 +290,6 @@ pub enum TransferError {
     ConnectionLoss,
     DiskFull,
     Other(String),
-}
-
-impl TransferError {
-    pub fn to_code(&self) -> u32 {
-        match self {
-            Self::Cancelled => 1,
-            Self::ConnectionLoss => 2,
-            Self::Rejected => 3,
-            Self::Other(_) => 4,
-            Self::DiskFull => 5,
-        }
-    }
-
-    pub fn from_code(code: u32) -> Option<Self> {
-        match code {
-            1 => Some(Self::Cancelled),
-            2 => Some(Self::ConnectionLoss),
-            3 => Some(Self::Rejected),
-            4 => Some(Self::Other("Transfer failed".to_string())),
-            5 => Some(Self::DiskFull),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Display for TransferError {
@@ -271,12 +316,12 @@ pub trait TransferObserver: Send + Sync {
         _bytes_done: u64,
         _job_name: &str,
         _total_files: u64,
+        _files_done: u64,
         _cancel_token: CancellationToken,
     ) {
     }
     fn on_chunk_transferred(&self, _transfer_id: Uuid, _bytes: u64) {}
-    fn on_transfer_complete(&self, _transfer_id: Uuid) {}
-    fn on_transfer_failed(&self, _transfer_id: Uuid, _error: &TransferError) {}
+    fn on_transfer_finished(&self, _transfer_id: Uuid, _state: TransferState) {}
     fn on_file_complete(&self, _transfer_id: Uuid, _file_name: &str) {}
     /// Called when a text/clipboard sharing event is received and accepted.
     fn on_text_received(&self, _peer: SocketAddr, _job_name: String, _content: String) {}

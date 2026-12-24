@@ -107,6 +107,40 @@ mod tests {
         assert_eq!(m.get_chunk_size(0), 100);
     }
 
+    /// Verifies expected_chunk_size returns None for out-of-range indices or zero-sized chunks.
+    #[test]
+    fn expected_chunk_size_checks_bounds() {
+        let m = Metadata {
+            file_id: 0,
+            relative_path: "".into(),
+            size: 10,
+            chunk_size: 4,
+            modified: 0,
+        };
+        assert_eq!(m.expected_chunk_size(0), Some(4));
+        assert_eq!(m.expected_chunk_size(1), Some(4));
+        assert_eq!(m.expected_chunk_size(2), Some(2));
+        assert_eq!(m.expected_chunk_size(3), None);
+
+        let zero_chunk = Metadata {
+            file_id: 0,
+            relative_path: "".into(),
+            size: 10,
+            chunk_size: 0,
+            modified: 0,
+        };
+        assert_eq!(zero_chunk.expected_chunk_size(0), None);
+
+        let empty = Metadata {
+            file_id: 0,
+            relative_path: "".into(),
+            size: 0,
+            chunk_size: 4,
+            modified: 0,
+        };
+        assert_eq!(empty.expected_chunk_size(0), None);
+    }
+
     /// Verifies that constructing a JobInstruction is a pure in-memory operation without disk side-effects.
     #[test]
     fn job_instruction_new_is_memory_only() {
@@ -151,6 +185,7 @@ mod tests {
         bv.set(0, true);
         let state_file = dir.path().join("resume.state");
         std::fs::write(&state_file, make_state_bytes(8, 123, bv.as_raw_slice())).unwrap();
+        std::fs::write(dir.path().join("resume.part"), vec![0u8; 8]).unwrap();
 
         let final_file = dir.path().join("resume.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
@@ -160,6 +195,33 @@ mod tests {
         assert!(ins.state.0[0]);
         assert!(!ins.state.0[1]);
         assert_eq!(ins.remaining_bytes, 4);
+    }
+
+    /// Verifies a state file without its matching partial file is discarded.
+    #[test]
+    fn job_instruction_load_state_missing_part_discards_state() {
+        let dir = tempdir().unwrap();
+        let m = Metadata {
+            file_id: 0,
+            relative_path: "missing.part.bin".into(),
+            size: 8,
+            chunk_size: 4,
+            modified: 123,
+        };
+        let mut ins = JobInstruction::new(m);
+        let state_file = dir.path().join("missing.part.state");
+        let mut bv = bitvec![u8, Lsb0; 0; 2];
+        bv.set(0, true);
+        std::fs::write(&state_file, make_state_bytes(8, 123, bv.as_raw_slice())).unwrap();
+
+        let final_file = dir.path().join("missing.part.bin");
+        ins.load_state_from_disk(&state_file, &final_file, true)
+            .unwrap();
+
+        assert!(!ins.is_resumed);
+        assert!(ins.state.0.not_any());
+        assert_eq!(ins.remaining_bytes, 8);
+        assert!(!state_file.exists());
     }
 
     /// Verifies that load_state_from_disk handles empty/truncated state files without panicking.
@@ -190,6 +252,7 @@ mod tests {
         let mut ins = JobInstruction::new(m.clone());
         let state_file = dir.path().join("truncated_payload.state");
         std::fs::write(&state_file, make_state_bytes(16, 0, &[])).unwrap();
+        std::fs::write(dir.path().join("truncated_payload.part"), vec![0u8; 16]).unwrap();
         let final_file = dir.path().join("truncated_payload.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
             .unwrap();
@@ -201,6 +264,7 @@ mod tests {
         let mut ins = JobInstruction::new(m);
         let state_file = dir.path().join("truncated.state");
         std::fs::write(&state_file, make_state_bytes(16, 0, &[0b0000_0001])).unwrap(); // Lsb0 order: bit 0 is true, others false
+        std::fs::write(dir.path().join("truncated.part"), vec![0u8; 16]).unwrap();
         let final_file = dir.path().join("truncated.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
             .unwrap();
@@ -342,7 +406,13 @@ mod tests {
             small_files: vec![],
         };
 
-        let result = manifest::parse(manifest, staging_dir.path(), TransferMode::Unique);
+        let result = manifest::parse(
+            manifest,
+            staging_dir.path(),
+            TransferMode::Unique,
+            false,
+            None,
+        );
         assert!(result.is_err(), "Path traversal should be rejected");
     }
 
@@ -383,8 +453,15 @@ mod tests {
             small_files: vec![],
         };
 
-        let (instructions, _staging, _) =
-            manifest::parse(manifest, downloads_dir.path(), TransferMode::Unique).unwrap();
+        let parsed = manifest::parse(
+            manifest,
+            downloads_dir.path(),
+            TransferMode::Unique,
+            false,
+            None,
+        )
+        .unwrap();
+        let instructions = parsed.instructions;
         assert_eq!(instructions.len(), 2);
 
         // Check that paths are correctly updated to unique names
@@ -392,6 +469,63 @@ mod tests {
         assert_eq!(
             instructions[1].metadata.relative_path,
             "MyPhotos (1)/pic1.jpg"
+        );
+    }
+
+    #[test]
+    fn manifest_parse_resume_reuses_unique_target_mapping() {
+        let downloads_dir = tempdir().unwrap();
+
+        // Simulate an existing folder plus the in-progress unique folder from attempt 1.
+        std::fs::create_dir(downloads_dir.path().join("webcache")).unwrap();
+        std::fs::create_dir(downloads_dir.path().join("webcache (1)")).unwrap();
+
+        let manifest = Manifest {
+            job_name: "webcache".into(),
+            top_level_targets: vec!["webcache".into()],
+            large_files: vec![Metadata {
+                file_id: 0,
+                relative_path: "webcache/data.bin".into(),
+                size: 5,
+                chunk_size: 4,
+                modified: 0,
+            }],
+            small_files: vec![],
+        };
+
+        let first = manifest::parse(
+            manifest.clone(),
+            downloads_dir.path(),
+            TransferMode::Unique,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            first.unique_mappings.get("webcache").map(String::as_str),
+            Some("webcache (2)")
+        );
+
+        // Resuming with the cached mapping from attempt 1 must stay in "webcache (1)".
+        let mut cached = std::collections::HashMap::new();
+        cached.insert("webcache".to_string(), "webcache (1)".to_string());
+        let resumed = manifest::parse(
+            manifest,
+            downloads_dir.path(),
+            TransferMode::Unique,
+            true,
+            Some(cached.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(resumed.unique_mappings, cached);
+        assert_eq!(
+            resumed.instructions[0].metadata.relative_path,
+            "webcache (1)/data.bin"
+        );
+        assert_eq!(
+            resumed.staging.top_level_prefix.as_deref(),
+            Some("webcache (1)")
         );
     }
 }

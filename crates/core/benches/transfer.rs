@@ -167,8 +167,6 @@ fn make_tempdir(base: Option<&PathBuf>) -> tempfile::TempDir {
 }
 
 fn benchmark_transfer(c: &mut Criterion) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let use_full = std::env::var("TENSOU_BENCH_FULL").is_ok_and(|v| v == "1");
     let bench_dir = std::env::var("TENSOU_BENCH_DIR").ok().map(PathBuf::from);
     let fixtures = if use_full {

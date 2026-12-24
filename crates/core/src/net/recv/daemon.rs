@@ -4,17 +4,19 @@ use crate::{
     net::{
         error,
         recv::{
-            pending::{AcceptResult, PendingTransfer},
+            pending::{AcceptOptions, AcceptResult, PendingTransfer},
             session::Receiver,
         },
     },
-    protocol::{TransferConsentHandler, TransferError, TransferObserver, TransferRequest},
+    protocol::{
+        TransferConsentHandler, TransferError, TransferObserver, TransferRequest, TransferState,
+    },
 };
 use mdns_sd::ServiceDaemon;
 use quinn::{Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
@@ -33,6 +35,7 @@ pub struct ReceiverDaemon {
 #[derive(Default)]
 struct ConsentRegistry {
     transfer_ids: Mutex<HashSet<Uuid>>,
+    unique_mappings: Mutex<HashMap<Uuid, HashMap<String, String>>>,
 }
 
 impl ConsentRegistry {
@@ -44,8 +47,24 @@ impl ConsentRegistry {
         self.transfer_ids.lock().unwrap().insert(transfer_id);
     }
 
+    fn get_unique_mappings(&self, transfer_id: Uuid) -> Option<HashMap<String, String>> {
+        self.unique_mappings
+            .lock()
+            .unwrap()
+            .get(&transfer_id)
+            .cloned()
+    }
+
+    fn set_unique_mappings(&self, transfer_id: Uuid, mappings: HashMap<String, String>) {
+        self.unique_mappings
+            .lock()
+            .unwrap()
+            .insert(transfer_id, mappings);
+    }
+
     fn remove(&self, transfer_id: Uuid) {
         self.transfer_ids.lock().unwrap().remove(&transfer_id);
+        self.unique_mappings.lock().unwrap().remove(&transfer_id);
     }
 }
 
@@ -209,29 +228,31 @@ impl ReceiverDaemon {
             receiver.total_full_size.saturating_sub(receiver.total_size),
             &receiver.job_name,
             receiver.total_files,
+            receiver.files_done,
             user_cancel_token.clone(),
         );
 
         tokio::select! {
             _ = user_cancel_token.cancelled() => {
-                connection.close(TransferError::Cancelled.to_code().into(), b"");
-                observer.on_transfer_failed(transfer_id, &TransferError::Cancelled);
+                let state = TransferState::Errored(TransferError::Cancelled);
+                connection.close(state.to_code().into(), b"");
+                observer.on_transfer_finished(transfer_id, state);
                 false
             }
 
             res = receiver.process_chunks(work_cancel_token.clone(), observer) => {
                 match res {
                     Ok(_) => {
-                        observer.on_transfer_complete(transfer_id);
+                        observer.on_transfer_finished(transfer_id, TransferState::Completed);
                         true
                     }
                     Err(e) => {
                         tracing::error!("Transfer chunk processing error: {e}");
-                        let classification = error::resolve_transfer_failure(
+                        let state = error::resolve_transfer_state(
                             connection,
                             &e,
                             Duration::from_millis(crate::transport().connection_closed_check_timeout_ms)).await;
-                        observer.on_transfer_failed(transfer_id, &classification);
+                        observer.on_transfer_finished(transfer_id, state);
                         false
                     }
                 }
@@ -256,8 +277,8 @@ impl ReceiverDaemon {
         // user_cancel_token: given to the GUI/observer — only cancelled by the user explicitly.
         let user_cancel_token = parent_cancel_token.child_token();
         // work_cancel_token: child of user_cancel_token, passed into disk writers.
-        // Internal failures (hash mismatch etc.) cancel this without affecting user_cancel_token,
-        // so the outer select! can't be fooled into thinking the user cancelled.
+        // TODO: theres not point of it if this works It is cancelled only by user cancellation; internal failures surface as
+        // typed errors instead of cancelling the shared token.
         let work_cancel_token = user_cancel_token.child_token();
         let config_clone = self.config.clone();
 
@@ -272,6 +293,7 @@ impl ReceiverDaemon {
             let peer = connection.remote_address();
 
             let pending = Self::read_transfer_request(&connection).await?;
+            let is_resume = consented_transfers.contains(pending.request.transfer_id);
             let is_accepted = Self::resolve_consent(
                 &config_clone,
                 &pending.request,
@@ -288,6 +310,7 @@ impl ReceiverDaemon {
                 };
                 let transfer_id = pending.request.transfer_id;
 
+                let existing_unique_mappings = consented_transfers.get_unique_mappings(transfer_id);
                 consented_transfers.insert(transfer_id);
 
                 match pending
@@ -296,11 +319,17 @@ impl ReceiverDaemon {
                         observer_clone.clone(),
                         transfer_id,
                         work_cancel_token.clone(),
-                        mode,
+                        AcceptOptions {
+                            mode,
+                            is_resume,
+                            existing_unique_mappings,
+                        },
                     )
                     .await
                 {
-                    Ok(AcceptResult::File(receiver)) => {
+                    Ok(AcceptResult::File(mut receiver)) => {
+                        let mappings = std::mem::take(&mut receiver.unique_mappings);
+                        consented_transfers.set_unique_mappings(transfer_id, mappings);
                         let completed = Self::run_receive_session(
                             &observer,
                             receiver,
@@ -316,12 +345,12 @@ impl ReceiverDaemon {
                         }
                     }
                     Ok(AcceptResult::Text) => {
-                        observer_clone.on_transfer_complete(transfer_id);
+                        observer_clone.on_transfer_finished(transfer_id, TransferState::Completed);
                         let _ = connection.closed().await;
                         consented_transfers.remove(transfer_id);
                     }
                     Err(e) => {
-                        let classification = error::resolve_transfer_failure(
+                        let state = error::resolve_transfer_state(
                             &connection,
                             &e,
                             Duration::from_millis(
@@ -329,7 +358,7 @@ impl ReceiverDaemon {
                             ),
                         )
                         .await;
-                        observer_clone.on_transfer_failed(transfer_id, &classification);
+                        observer_clone.on_transfer_finished(transfer_id, state);
                         consented_transfers.remove(transfer_id);
                     }
                 }

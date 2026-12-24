@@ -3,7 +3,7 @@ use crate::{
     disk::TransferStaging,
     protocol::{
         ChunkHeader, ChunkPacket, ChunkPacketReceiver, ChunkPacketSender, JobInstruction, Metadata,
-        State, TransferObserver,
+        State, TransferError, TransferObserver,
     },
 };
 use std::collections::HashSet;
@@ -31,6 +31,7 @@ fn write_one_small_file(
     payload: &SmallFilePayload,
     staging: &TransferStaging,
     created_dirs: &mut HashSet<std::path::PathBuf>,
+    created_staging_dirs: &mut HashSet<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     let final_path = staging.final_path(&payload.relative_path);
     if let Some(parent) = final_path.parent()
@@ -40,13 +41,24 @@ fn write_one_small_file(
         created_dirs.insert(parent.to_path_buf());
     }
 
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&final_path)?;
-    file.write_all(&payload.data)?;
-    let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(payload.modified));
+    let temp_path = staging.small_file_temp_path(&payload.relative_path);
+    if let Some(parent) = temp_path.parent()
+        && !created_staging_dirs.contains(parent)
+    {
+        std::fs::create_dir_all(parent)?;
+        created_staging_dirs.insert(parent.to_path_buf());
+    }
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp_path)?;
+        file.write_all(&payload.data)?;
+        let _ = file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(payload.modified));
+    }
+    std::fs::rename(&temp_path, &final_path)?;
     Ok(())
 }
 
@@ -59,11 +71,17 @@ pub fn write_small_files_to_disk(
     // Cache parent dirs already created so redundant create_dir_all syscalls
     // don't multiply filesystem/antivirus filter work across thousands of files.
     let mut created_dirs = HashSet::new();
+    let mut created_staging_dirs = HashSet::new();
 
     while let Ok(payload) = rx.recv() {
         let file_name = payload.relative_path.as_str();
         let data_len = payload.data.len() as u64;
-        write_one_small_file(&payload, &staging, &mut created_dirs)?;
+        write_one_small_file(
+            &payload,
+            &staging,
+            &mut created_dirs,
+            &mut created_staging_dirs,
+        )?;
         observer.on_file_complete(transfer_id, file_name);
         observer.on_chunk_transferred(transfer_id, data_len);
     }
@@ -102,7 +120,6 @@ impl ReceiveSessionInner {
                             let size = packet.bytes.len() as u64;
 
                             if !self.write_chunk_internal(&packet).await? {
-                                self.cancel_token.cancel();
                                 anyhow::bail!("Chunk integrity check failed — retry the transfer");
                             } else {
                                 chunks_since_save += 1;
@@ -138,6 +155,12 @@ impl ReceiveSessionInner {
         if self.metadata.size <= self.metadata.chunk_size {
             return Ok(());
         }
+
+        // Persisted chunk bits must never outrun the partial file contents.
+        if let Some(file) = self.file.lock().await.as_ref() {
+            file.sync_all().await?;
+        }
+
         let buf = {
             let state = self.state.lock().unwrap();
             let raw = state.0.as_raw_slice();
@@ -293,6 +316,26 @@ impl ReceiveSession {
     }
 
     pub async fn write_chunk(&self, header: ChunkHeader, bytes: Vec<u8>) -> anyhow::Result<()> {
+        let expected_len = self
+            .inner
+            .metadata
+            .expected_chunk_size(header.index)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid chunk index {} for {:?}",
+                    header.index,
+                    self.inner.metadata.relative_path
+                )
+            })?;
+        let actual_len = bytes.len() as u64;
+        if actual_len != expected_len {
+            let err = anyhow::Error::new(TransferError::ConnectionLoss);
+            return Err(err.context(format!(
+                "Truncated chunk {} for {:?}: got {} bytes, expected {}",
+                header.index, self.inner.metadata.relative_path, actual_len, expected_len
+            )));
+        }
+
         let maybe_rx = self.rx.lock().unwrap().take();
         if let Some(rx) = maybe_rx {
             let inner = self.inner.clone();

@@ -3,7 +3,9 @@ mod callbacks;
 pub mod state;
 pub mod views;
 
-use crate::state::{ConsentRegistry, GuiConsentHandler, GuiEvent, GuiTransferObserver};
+use crate::state::{
+    ConfigChange, ConsentRegistry, GuiConsentHandler, GuiEvent, GuiTransferObserver,
+};
 pub use state::{GuiDevice, GuiTransfer};
 use std::{
     collections::HashMap,
@@ -21,7 +23,18 @@ pub use views::run_gui;
 
 pub fn run() -> anyhow::Result<()> {
     println!("Launching Tensou GUI...");
-    let config = Config::load_or_create();
+    let config = match Config::load_or_create() {
+        Ok(config) => config,
+        Err(e) => {
+            tracing::error!("{e:#}");
+            rfd::MessageDialog::new()
+                .set_title("Tensou configuration error")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(format!("{e:#}"))
+                .show();
+            return Err(e);
+        }
+    };
     tensou_core::init_transport(config.transport_config.clone());
     let device_uuid = config.device_uuid.clone();
 
@@ -40,22 +53,49 @@ pub fn run() -> anyhow::Result<()> {
 
     let daemon_event_tx = event_tx.clone();
     let daemon_consent_registry = consent_registry.clone();
-    let port = config.listen_port;
     let config_mutex = Arc::new(Mutex::new(config));
     let config_clone = config_mutex.clone();
 
-    let (reload_tx, reload_rx) = mpsc::channel::<()>(1);
+    let (control_tx, mut control_rx) = mpsc::channel::<ConfigChange>(16);
 
     tokio::spawn(async move {
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), port);
+        loop {
+            let (port, target_dir) = {
+                let config = config_clone.lock().unwrap();
+                (config.listen_port, config.target_dir.clone())
+            };
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), port);
 
-        let target_dir = {
-            let config = config_clone.lock().unwrap();
-            config.target_dir.clone()
-        };
+            let daemon = match ReceiverDaemon::new(bind_addr, config_clone.clone()) {
+                Ok(daemon) => {
+                    let _ = daemon_event_tx.send(GuiEvent::ReceiverStatus {
+                        message: format!("Listening on UDP port {port}"),
+                        is_error: false,
+                    });
+                    daemon
+                }
+                Err(e) => {
+                    tracing::error!("Failed to start receiver on UDP port {port}: {e}");
+                    let message = format!("Receiver failed to start on UDP port {port}: {e}");
+                    let _ = daemon_event_tx.send(GuiEvent::ReceiverError(message));
 
-        if let Ok(daemon) = ReceiverDaemon::new(bind_addr, config_clone) {
-            let cancel_token = CancellationToken::new();
+                    // Keep the GUI running and wait for a config change that may fix startup.
+                    loop {
+                        match control_rx.recv().await {
+                            Some(ConfigChange::RestartReceiver) => {
+                                let _ = daemon_event_tx.send(GuiEvent::ReceiverStatus {
+                                    message: "Restarting receiver...".to_string(),
+                                    is_error: false,
+                                });
+                                break;
+                            }
+                            Some(ConfigChange::ReloadDiscovery) => continue,
+                            None => return,
+                        }
+                    }
+                    continue;
+                }
+            };
 
             let observer = Arc::new(GuiTransferObserver {
                 tx: daemon_event_tx.clone(),
@@ -64,13 +104,47 @@ pub fn run() -> anyhow::Result<()> {
             });
 
             let consent_handler = Arc::new(GuiConsentHandler {
-                registry: daemon_consent_registry,
+                registry: daemon_consent_registry.clone(),
                 event_tx: daemon_event_tx.clone(),
             });
 
-            daemon
-                .run(consent_handler, observer, cancel_token, reload_rx)
-                .await;
+            let cancel_token = CancellationToken::new();
+            let (reload_tx, reload_rx) = mpsc::channel::<()>(1);
+            let daemon_fut = daemon.run(consent_handler, observer, cancel_token.clone(), reload_rx);
+            tokio::pin!(daemon_fut);
+
+            let mut restart = false;
+            loop {
+                tokio::select! {
+                    _ = &mut daemon_fut => break,
+                    maybe_change = control_rx.recv() => {
+                        match maybe_change {
+                            Some(ConfigChange::ReloadDiscovery) => {
+                                let _ = reload_tx.try_send(());
+                            }
+                            Some(ConfigChange::RestartReceiver) => {
+                                let _ = daemon_event_tx.send(GuiEvent::ReceiverStatus {
+                                    message: "Restarting receiver...".to_string(),
+                                    is_error: false,
+                                });
+                                cancel_token.cancel();
+                                (&mut daemon_fut).await;
+                                restart = true;
+                                break;
+                            }
+                            None => {
+                                cancel_token.cancel();
+                                (&mut daemon_fut).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !restart {
+                break;
+            }
         }
     });
 
@@ -80,7 +154,7 @@ pub fn run() -> anyhow::Result<()> {
         event_rx,
         consent_registry,
         config_mutex,
-        reload_tx,
+        control_tx,
     )?;
 
     Ok(())

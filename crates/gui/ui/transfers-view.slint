@@ -128,13 +128,14 @@ export component TransfersView inherits VerticalLayout {
                                 HorizontalLayout {
                                     spacing: 6px;
                                     if transfer.is_sender: ZenButton {
-                                        text: transfer.speed_eta == "Paused" ? "Resume" : "Pause";
-                                        width: 72px;
+                                        text: transfer.pause_button_text;
+                                        enabled: transfer.pause_button_enabled;
+                                        width: 88px;
                                         height: 32px;
                                         clicked => {
-                                            if (transfer.speed_eta == "Paused") {
+                                            if (transfer.is_paused) {
                                                 Logic.resume_transfer(transfer.id);
-                                            } else {
+                                            } else if (transfer.pause_button_enabled) {
                                                 Logic.pause_transfer(transfer.id);
                                             }
                                         }
@@ -151,22 +152,39 @@ export component TransfersView inherits VerticalLayout {
                                 }
                             }
 
-                            // Speed / ETA promoted to a bold, prominent line
+                            // Speed / ETA and transfer size / file count
                             HorizontalLayout {
                                 alignment: space-between;
+                                spacing: 12px;
+
                                 Text {
                                     text: transfer.speed_eta;
                                     color: Theme.secondary;
                                     font-size: 12px;
                                     font-weight: 600;
+                                    vertical-alignment: center;
                                 }
 
-                                Text {
-                                    text: transfer.bytes_transferred;
-                                    color: Theme.text-secondary;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: transfer.bytes_transferred;
+                                        color: Theme.text-secondary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: end;
+                                    }
+
+                                    if transfer.files_progress != "": Text {
+                                        text: transfer.files_progress;
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: end;
+                                    }
                                 }
                             }
 
@@ -273,6 +291,14 @@ export component TransfersView inherits VerticalLayout {
                                     font-size: 12px;
                                     font-weight: 600;
                                 }
+                            }
+
+                            if transfer.status_detail != "": Text {
+                                text: transfer.status_detail;
+                                color: Theme.error;
+                                font-size: 11px;
+                                font-weight: 600;
+                                wrap: word-wrap;
                             }
 
                             HorizontalLayout {

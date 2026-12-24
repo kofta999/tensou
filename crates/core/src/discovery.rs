@@ -67,7 +67,10 @@ fn select_best_ipv4<'a>(addrs: impl IntoIterator<Item = &'a ScopedIp>) -> Option
 #[derive(Debug)]
 pub enum DiscoveryEvent {
     DeviceFound(DiscoveredDevice),
-    DeviceLost(String),
+    DeviceLost {
+        fullname: String,
+        device_uuid: String,
+    },
 }
 
 #[derive(Debug)]
@@ -123,7 +126,7 @@ pub async fn scan_for_receivers(
     let daemon = ServiceDaemon::new()?;
     let receiver = daemon.browse(SERVICE_TYPE)?;
 
-    let mut discovered_devices: HashMap<String, SocketAddr> = HashMap::new();
+    let mut discovered_devices: HashMap<String, (SocketAddr, String)> = HashMap::new();
 
     let mut verify_interval = time::interval(Duration::from_secs(10));
     verify_interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -149,7 +152,7 @@ pub async fn scan_for_receivers(
                             let os_type = info.get_properties().get_property_val_str("os_type").unwrap_or_default().to_string();
 
                             let is_new_or_changed = match discovered_devices.get(&fullname) {
-                                Some(&existing_addr) => existing_addr != socket_addr,
+                                Some((existing_addr, _)) => *existing_addr != socket_addr,
                                 None => true,
                             };
 
@@ -167,7 +170,13 @@ pub async fn scan_for_receivers(
 
                                 if is_valid {
                                     tracing::info!("Resolved target receiver: name={}, uuid={}, addr={}", display_name, device_uuid, socket_addr);
-                                    discovered_devices.insert(fullname.clone(), socket_addr);
+                                    // A rename changes the mDNS fullname. Drop the old
+                                    // entry for this UUID so its later removal can't
+                                    // evict the renamed device from the UI.
+                                    discovered_devices.retain(|old_fullname, (_, old_uuid)| {
+                                        old_fullname == &fullname || old_uuid != &device_uuid
+                                    });
+                                    discovered_devices.insert(fullname.clone(), (socket_addr, device_uuid.clone()));
 
                                     let device = DiscoveredDevice {
                                         display_name,
@@ -186,7 +195,9 @@ pub async fn scan_for_receivers(
 
                     ServiceEvent::ServiceRemoved(_, fullname) => {
                         tracing::info!("Receiver service removed from mDNS: {}", fullname);
-                        if discovered_devices.remove(&fullname).is_some() && tx.send(DiscoveryEvent::DeviceLost(fullname)).await.is_err() {
+                        if let Some((_, device_uuid)) = discovered_devices.remove(&fullname)
+                            && tx.send(DiscoveryEvent::DeviceLost { fullname, device_uuid }).await.is_err()
+                        {
                             break;
                         }
                     }

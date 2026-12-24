@@ -10,6 +10,7 @@ use tensou_core::net::Sender;
 use tensou_core::protocol::SenderInfo;
 use tensou_core::protocol::TransferConsentHandler;
 use tensou_core::protocol::TransferObserver;
+use tensou_core::protocol::TransferState;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -57,26 +58,26 @@ struct TestObserver;
 impl TransferObserver for TestObserver {}
 
 struct SignalObserver {
-    done_tx: tokio::sync::mpsc::UnboundedSender<Result<(), tensou_core::protocol::TransferError>>,
+    done_tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
 }
 impl TransferObserver for SignalObserver {
-    fn on_transfer_complete(&self, _transfer_id: Uuid) {
-        let _ = self.done_tx.send(Ok(()));
-    }
-
-    fn on_transfer_failed(&self, _transfer_id: Uuid, error: &tensou_core::protocol::TransferError) {
-        let _ = self.done_tx.send(Err(error.clone()));
+    fn on_transfer_finished(&self, _transfer_id: Uuid, state: TransferState) {
+        let _ = self.done_tx.send(state);
     }
 }
 
 async fn wait_for_receiver(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Result<(), tensou_core::protocol::TransferError>>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<TransferState>,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(60), rx.recv())
+    match tokio::time::timeout(Duration::from_secs(60), rx.recv())
         .await
         .map_err(|_| anyhow::anyhow!("Receiver did not finish within 60s"))?
         .ok_or_else(|| anyhow::anyhow!("Receiver signal channel closed"))?
-        .map_err(|e| anyhow::anyhow!("Receiver transfer failed: {e}"))
+    {
+        TransferState::Completed => Ok(()),
+        TransferState::Paused => anyhow::bail!("Receiver transfer paused"),
+        TransferState::Errored(e) => anyhow::bail!("Receiver transfer failed: {e}"),
+    }
 }
 
 fn make_config(dest: &std::path::Path, overwrite: bool) -> Arc<Mutex<Config>> {
@@ -113,8 +114,6 @@ async fn spawn_daemon(
 /// Verifies a successful, byte-perfect single file transfer over the loopback network.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_full_network_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("source.bin");
@@ -157,8 +156,6 @@ async fn test_full_network_transfer() -> anyhow::Result<()> {
 /// Verifies unique file name generation when a naming collision occurs at the receiver destination.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_unique_naming_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path_1 = source_dir.path().join("source.bin");
@@ -225,11 +222,169 @@ async fn test_unique_naming_transfer() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies unique mode renames colliding small files instead of overwriting
+/// existing destination files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_unique_mode_small_file_does_not_overwrite_existing() -> anyhow::Result<()> {
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let source_path = source_dir.path().join("note.bin");
+    let new_content = b"new small file content";
+    std::fs::write(&source_path, new_content)?;
+
+    let existing_path = dest_dir.path().join("note.bin");
+    let old_content = b"existing destination content";
+    std::fs::write(&existing_path, old_content)?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), false),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_path)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    assert_eq!(std::fs::read(&existing_path)?, old_content);
+    let renamed_path = dest_dir.path().join("note (1).bin");
+    assert_eq!(std::fs::read(&renamed_path)?, new_content);
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Verifies resumed Unique-mode transfers remember receiver-renamed small files
+/// and do not resend files that already completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_pause_resume_unique_small_files_keep_renamed_path() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering};
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_name = "unique_small_resume";
+    let job_dir = source_dir.path().join(job_name);
+    std::fs::create_dir_all(&job_dir)?;
+    let file_count = 120usize;
+    for i in 0..file_count {
+        std::fs::write(
+            job_dir.join(format!("small_{i}.bin")),
+            vec![0x61u8 + (i % 20) as u8; 4096],
+        )?;
+    }
+
+    let existing_dir = dest_dir.path().join(job_name);
+    std::fs::create_dir_all(&existing_dir)?;
+    std::fs::write(existing_dir.join("original.txt"), b"keep me")?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), false),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    struct PauseAfterFirstFile {
+        cancel: CancellationToken,
+        is_paused: Arc<StdAtomicBool>,
+        paused: StdAtomicBool,
+    }
+    impl TransferObserver for PauseAfterFirstFile {
+        fn on_file_complete(&self, _id: Uuid, _path: &str) {
+            if !self.paused.swap(true, Ordering::Relaxed) {
+                self.is_paused.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    let transfer_id = Uuid::new_v4();
+    let cancel = CancellationToken::new();
+    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        cancel.clone(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let observer = Arc::new(PauseAfterFirstFile {
+        cancel,
+        is_paused: is_paused.clone(),
+        paused: StdAtomicBool::new(false),
+    });
+    assert_eq!(
+        client.process_chunks(observer, is_paused).await?,
+        TransferState::Paused
+    );
+
+    let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
+    assert_eq!(paused_event, TransferState::Paused);
+
+    let mut resumed = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let resumed_files = resumed.get_files_done();
+    assert!(
+        resumed_files > 0,
+        "renamed small files completed before pause should be skipped on resume"
+    );
+    assert_eq!(
+        resumed
+            .process_chunks(
+                Arc::new(TestObserver {}),
+                Arc::new(StdAtomicBool::new(false)),
+            )
+            .await?,
+        TransferState::Completed
+    );
+    wait_for_receiver(&mut done_rx).await?;
+
+    assert_eq!(
+        std::fs::read(existing_dir.join("original.txt"))?,
+        b"keep me"
+    );
+    let received_job = dest_dir.path().join(format!("{job_name} (1)"));
+    for i in 0..file_count {
+        let dest = received_job.join(format!("small_{i}.bin"));
+        assert_eq!(
+            std::fs::read(&dest)?,
+            vec![0x61u8 + (i % 20) as u8; 4096],
+            "missing or wrong resumed small file {}",
+            dest.display()
+        );
+    }
+
+    server_handle.abort();
+    Ok(())
+}
+
 /// Verifies that a transfer is rejected properly by the receiver consent handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_transfer_rejected() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("file.bin");
@@ -263,8 +418,6 @@ async fn test_transfer_rejected() -> anyhow::Result<()> {
 /// Verifies a complete directory transfer containing nested subdirectories and files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_directory_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -318,8 +471,6 @@ async fn test_directory_transfer() -> anyhow::Result<()> {
 /// Verifies that sender-side cancellation mid-transfer keeps partial staging files intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_sender_cancel_leaves_partial_files() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("big.bin");
@@ -372,8 +523,6 @@ async fn test_sender_cancel_leaves_partial_files() -> anyhow::Result<()> {
 /// Verifies that receiver-side cancellation mid-transfer keeps partial staging files intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("big.bin");
@@ -395,7 +544,7 @@ async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
         fn on_chunk_transferred(&self, _id: Uuid, _bytes: u64) {
             self.cancel.cancel();
         }
-        fn on_transfer_failed(&self, _id: Uuid, _err: &tensou_core::protocol::TransferError) {
+        fn on_transfer_finished(&self, _transfer_id: Uuid, _state: TransferState) {
             let _ = self.done_tx.send(());
         }
     }
@@ -442,8 +591,6 @@ async fn test_receiver_cancel_leaves_partial_files() -> anyhow::Result<()> {
 /// Measures the performance of transferring many small files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_many_small_files_performance() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_folder = source_dir.path().join("small_files");
@@ -515,7 +662,6 @@ async fn test_many_small_files_performance() -> anyhow::Result<()> {
 /// by the auto-reconnect logic and the file completes successfully.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_reconnect_resumes_after_connection_drop() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("drop_source.bin");
@@ -582,8 +728,6 @@ async fn test_reconnect_resumes_after_connection_drop() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_small_files_mtime_and_integrity() -> anyhow::Result<()> {
     use std::time::{Duration, SystemTime};
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
@@ -656,8 +800,6 @@ async fn test_small_files_mtime_and_integrity() -> anyhow::Result<()> {
 /// not Vec position, when small files precede large files in the manifest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -722,8 +864,6 @@ async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()>
 /// file with the same name must not silently corrupt a new transfer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -779,8 +919,6 @@ async fn test_stale_staging_does_not_corrupt_new_transfer() -> anyhow::Result<()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_immediate_sync_completion_no_deadlock() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
 
@@ -835,19 +973,17 @@ async fn test_immediate_sync_completion_no_deadlock() -> anyhow::Result<()> {
 async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Result<()> {
     use tensou_core::protocol::TransferError;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("abort.bin");
     std::fs::write(&source_path, vec![0x77u8; 24 * 1024 * 1024])?;
 
     struct FailureCaptureObserver {
-        tx: tokio::sync::mpsc::UnboundedSender<TransferError>,
+        tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
     }
     impl TransferObserver for FailureCaptureObserver {
-        fn on_transfer_failed(&self, _id: Uuid, error: &TransferError) {
-            let _ = self.tx.send(error.clone());
+        fn on_transfer_finished(&self, _transfer_id: Uuid, state: TransferState) {
+            let _ = self.tx.send(state);
         }
     }
 
@@ -900,7 +1036,7 @@ async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Resu
 
     assert_eq!(
         err,
-        TransferError::ConnectionLoss,
+        TransferState::Errored(TransferError::ConnectionLoss),
         "Aborted connection should be classified as ConnectionLoss, got: {:?}",
         err
     );
@@ -911,8 +1047,6 @@ async fn test_aborted_connection_classified_as_connection_loss() -> anyhow::Resu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let source_path = source_dir.path().join("pause_resume.bin");
@@ -981,6 +1115,202 @@ async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that pausing and resuming a multi-file folder transfer in Overwrite
+/// mode continues from the persisted receiver state instead of restarting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64, Ordering};
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("resume_overwrite");
+    std::fs::create_dir_all(&job_dir)?;
+
+    for i in 0..40 {
+        std::fs::write(job_dir.join(format!("small_{i}.bin")), vec![0x31u8; 4096])?;
+    }
+    for i in 0..20 {
+        std::fs::write(
+            job_dir.join(format!("medium_{i}.bin")),
+            vec![0x52u8; 256 * 1024],
+        )?;
+    }
+    for i in 0..2 {
+        let mut large = vec![0u8; 10 * 1024 * 1024];
+        rand::rng().fill_bytes(&mut large);
+        std::fs::write(job_dir.join(format!("large_{i}.bin")), &large)?;
+    }
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let transfer_id = Uuid::new_v4();
+
+    struct PauseAfterBytes {
+        cancel: CancellationToken,
+        is_paused: Arc<StdAtomicBool>,
+        seen: AtomicU64,
+        threshold: u64,
+    }
+    impl TransferObserver for PauseAfterBytes {
+        fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
+            if self.seen.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.threshold {
+                self.is_paused.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        cancel.clone(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let observer = Arc::new(PauseAfterBytes {
+        cancel,
+        is_paused: is_paused.clone(),
+        seen: AtomicU64::new(0),
+        threshold: 6 * 1024 * 1024,
+    });
+    let sender_state = client.process_chunks(observer, is_paused).await?;
+    assert_eq!(
+        sender_state,
+        TransferState::Paused,
+        "Sender should report Paused after draining in-flight chunks"
+    );
+    let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
+    assert_eq!(
+        paused_event,
+        TransferState::Paused,
+        "Pausing should suspend with Paused, not cancel"
+    );
+
+    // Resume with the same transfer id; this is how the GUI resumes a paused transfer.
+    let mut resumed = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let resumed_bytes = resumed.get_bytes_done();
+    let resumed_files = resumed.get_files_done();
+    assert!(
+        resumed_bytes > 0,
+        "Resumed transfer should keep previously received bytes (got {resumed_bytes})"
+    );
+    assert!(
+        resumed_files > 0,
+        "Resumed transfer should keep previously completed files (got {resumed_files})"
+    );
+    assert!(
+        resumed_bytes < resumed.get_total_bytes(),
+        "Resumed transfer should not restart with all bytes already done"
+    );
+
+    let resumed_state = resumed
+        .process_chunks(
+            Arc::new(TestObserver {}),
+            Arc::new(StdAtomicBool::new(false)),
+        )
+        .await?;
+    assert_eq!(resumed_state, TransferState::Completed);
+    wait_for_receiver(&mut done_rx).await?;
+
+    let received_job = dest_dir.path().join("resume_overwrite");
+    assert!(received_job.join("large_0.bin").exists());
+    assert!(received_job.join("large_1.bin").exists());
+    assert!(received_job.join("small_39.bin").exists());
+    assert!(received_job.join("medium_19.bin").exists());
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Verifies that pausing during the small-file phase reports a resumable
+/// connection loss instead of an "unexpected end of file" transfer failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pause_during_small_file_stream_is_connection_loss() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering};
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_dir = source_dir.path().join("small_pause");
+    std::fs::create_dir_all(&job_dir)?;
+
+    for i in 0..120 {
+        std::fs::write(job_dir.join(format!("small_{i}.bin")), vec![0x7Au8; 4096])?;
+    }
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), true),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    struct PauseAfterFirstFile {
+        cancel: CancellationToken,
+        is_paused: Arc<StdAtomicBool>,
+        paused: StdAtomicBool,
+    }
+    impl TransferObserver for PauseAfterFirstFile {
+        fn on_file_complete(&self, _id: Uuid, _path: &str) {
+            if !self.paused.swap(true, Ordering::Relaxed) {
+                self.is_paused.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        cancel.clone(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    let observer = Arc::new(PauseAfterFirstFile {
+        cancel,
+        is_paused: is_paused.clone(),
+        paused: StdAtomicBool::new(false),
+    });
+    let sender_state = client.process_chunks(observer, is_paused).await?;
+    assert_eq!(sender_state, TransferState::Paused);
+
+    let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
+    assert_eq!(
+        paused_event,
+        TransferState::Paused,
+        "Pausing during small files should suspend with Paused"
+    );
+
+    server_handle.abort();
+    Ok(())
+}
+
 /// Perf fixture for the small-file pipeline (Step 0 of the small-file fixes).
 ///
 /// Env knobs:
@@ -994,8 +1324,6 @@ async fn test_rapid_pause_resume_no_race() -> anyhow::Result<()> {
 /// Run with: `cargo test -p tensou-core --test net perf_small_files -- --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_small_files() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let num_files: usize = std::env::var("TENSOU_PERF_FILES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1209,8 +1537,6 @@ fn create_tiny_fixture(
 /// no-op-observer `perf_small_files` run to convict or exonerate the observer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let num_files: usize = std::env::var("TENSOU_PERF_FILES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1312,8 +1638,6 @@ async fn perf_small_files_gui_observer() -> anyhow::Result<()> {
 /// over loopback must arrive byte-perfect with `.tensou` cleaned up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_mixed_overlap_byte_perfect() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let job_dir = source_dir.path().join("mixed_job");
@@ -1383,8 +1707,6 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tensou_core::SMALL_FILE_THRESHOLD;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let job_dir = source_dir.path().join("slow_small_job");
@@ -1404,8 +1726,7 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
         small_done: AtomicUsize,
         large_before_all_small: AtomicBool,
         small_total: usize,
-        done_tx:
-            tokio::sync::mpsc::UnboundedSender<Result<(), tensou_core::protocol::TransferError>>,
+        done_tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
     }
     impl TransferObserver for SlowSmallObserver {
         fn on_chunk_transferred(&self, _id: Uuid, bytes: u64) {
@@ -1416,11 +1737,8 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
                 self.large_before_all_small.store(true, Ordering::Relaxed);
             }
         }
-        fn on_transfer_complete(&self, _id: Uuid) {
-            let _ = self.done_tx.send(Ok(()));
-        }
-        fn on_transfer_failed(&self, _id: Uuid, error: &tensou_core::protocol::TransferError) {
-            let _ = self.done_tx.send(Err(error.clone()));
+        fn on_transfer_finished(&self, _transfer_id: Uuid, state: TransferState) {
+            let _ = self.done_tx.send(state);
         }
     }
 
@@ -1477,8 +1795,6 @@ async fn test_overlap_slow_small_writer_does_not_block_large_phase() -> anyhow::
 async fn test_overlap_reconnect_mid_transfer_resumes_byte_perfect() -> anyhow::Result<()> {
     use tensou_core::SMALL_FILE_THRESHOLD;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let job_dir = source_dir.path().join("reconnect_overlap");
@@ -1533,11 +1849,11 @@ async fn test_overlap_reconnect_mid_transfer_resumes_byte_perfect() -> anyhow::R
         .process_chunks(drop_obs, Arc::new(AtomicBool::new(false)))
         .await?;
 
-    // Drain the ConnectionLoss notification from the dropped connection, then wait for completion
+    // Drain the failure notification from the dropped connection, then wait for completion
     loop {
         match tokio::time::timeout(Duration::from_secs(15), done_rx.recv()).await? {
-            Some(Ok(())) => break,
-            Some(Err(_)) => continue,
+            Some(TransferState::Completed) => break,
+            Some(_) => continue,
             None => anyhow::bail!("Receiver channel closed before completion"),
         }
     }

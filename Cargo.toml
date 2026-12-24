@@ -6,11 +6,15 @@ edition = "2024"
 authors = ["kofta999"]
 description = "A fast and secure file transfer tool."
 homepage = "https://github.com/kofta999/tensou"
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0.102"
 dirs = "6.0.0"
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_bytes = "0.11.19"
 rand = "0.10.1"
@@ -45,6 +49,7 @@ edition.workspace = true
 authors.workspace = true
 description.workspace = true
 homepage.workspace = true
+license.workspace = true
 build = "build.rs"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
@@ -67,8 +72,16 @@ homepage = "https://github.com/kofta999/tensou"
 out-dir = "./dist"
 before-packaging-command = "cargo build --release"
 binaries-dir = "target/release"
-formats = ["appimage"]
-icons = ["assets/icon.png"]
+formats = ["appimage", "deb", "wix"]
+icons = ["assets/icon.png", "assets/icon.ico"]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/tensou", dest = "/usr/bin/tensou", mode = "0755" },
+    { source = "packaging/tensou.desktop", dest = "/usr/share/applications/tensou.desktop", mode = "0644" },
+    { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/tensou.png", mode = "0644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/tensou/LICENSE", mode = "0644", doc = true },
+]
 
 [features]
 default = ["gui"]

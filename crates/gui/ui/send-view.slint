@@ -13,6 +13,7 @@ export component SendView inherits FocusScope {
     in-out property <bool> is_direct_connect: false;
     in-out property <bool> showing_text_modal: false;
     in-out property <string> text_to_send: "";
+    in-out property <bool> direct_ip_invalid: false;
 
     // Background click-away handler to clear focus
     TouchArea {
@@ -176,10 +177,11 @@ export component SendView inherits FocusScope {
 
                         ip_input := Input {
                             text: AppData.direct_ip;
-                            placeholder: "192.168.1.100:6967";
+                            placeholder: "192.168.1.100 or ip:port";
                             horizontal-stretch: 1;
                             edited(text) => {
                                 AppData.direct_ip = text;
+                                root.direct_ip_invalid = false;
                                 Logic.direct_ip_changed(text);
                             }
                         }
@@ -190,10 +192,24 @@ export component SendView inherits FocusScope {
                             height: 38px;
                             primary: true;
                             clicked => {
-                                is_direct_connect = true;
-                                showing_device_actions = true;
+                                if (Logic.validate_direct_ip(AppData.direct_ip)) {
+                                    root.direct_ip_invalid = false;
+                                    is_direct_connect = true;
+                                    showing_device_actions = true;
+                                } else {
+                                    root.direct_ip_invalid = true;
+                                    Logic.show_error("Enter a valid IP address, like 192.168.1.100 or 192.168.1.100:6967.");
+                                }
                             }
                         }
+                    }
+
+                    if root.direct_ip_invalid: Text {
+                        text: "Enter a valid IPv4/IPv6 address. Port defaults to 6967.";
+                        color: Theme.error;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
                     }
                 }
             }
@@ -266,14 +282,16 @@ export component SendView inherits FocusScope {
 
                                 Image {
                                     source: {
-                                        if (AppData.os_type == "linux") {
+                                        if (is_direct_connect) {
+                                            @image-url("icons/network.svg")
+                                        } else if (selected_device.os_type == "linux") {
                                             @image-url("icons/linux.svg")
-                                        } else if (AppData.os_type == "windows") {
+                                        } else if (selected_device.os_type == "windows") {
                                             @image-url("icons/windows.svg")
-                                        } else if (AppData.os_type == "macos") {
+                                        } else if (selected_device.os_type == "macos") {
                                             @image-url("icons/macos.svg")
                                         } else {
-                                            @image-url("icons/linux.svg")
+                                            @image-url("icons/network.svg")
                                         }
                                     }
                                     width: 18px;
@@ -294,62 +312,7 @@ export component SendView inherits FocusScope {
                 }
             }
 
-            // Part 2: Drag & Drop Space (File Drop Area)
-            Rectangle {
-                background: Theme.background;
-                border-radius: 12px;
-                border-width: 2px;
-                border-color: Theme.surface-hover;
-                height: 120px;
-
-                animate background { duration: 150ms; }
-                animate border-color { duration: 150ms; }
-
-                /*
-                actions_drop_area := DropArea {
-                    width: 100%;
-                    height: 100%;
-                    can-drop(event) => {
-                        return DragAction.copy;
-                    }
-                    dropped(event) => {
-                        if is_direct_connect {
-                            Logic.direct_send_dropped_file(AppData.direct_ip, event.data);
-                        } else {
-                            Logic.device_send_dropped_file(selected_device, event.data);
-                        }
-                        return DragAction.copy;
-                    }
-                }
-                */
-
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 12px;
-
-                    HorizontalLayout {
-                        alignment: center;
-                        Image {
-                            source: @image-url("icons/file.svg");
-                            width: 36px;
-                            height: 36px;
-                            colorize: Theme.text-secondary;
-                            animate colorize { duration: 150ms; }
-                        }
-                    }
-
-                    Text {
-                        text: "Select files or folders to send";
-                        color: Theme.text-secondary;
-                        font-size: 13px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        animate color { duration: 150ms; }
-                    }
-                }
-            }
-
-            // Part 3: Buttons stacked under each other
+            // Part 2: Send action buttons
             VerticalLayout {
                 spacing: 10px;
 
@@ -383,7 +346,7 @@ export component SendView inherits FocusScope {
 
                 ZenButton {
                     text: "Send Text";
-                    icon: @image-url("icons/user.svg");
+                    icon: @image-url("icons/clipboard.svg");
                     has_icon: true;
                     primary: false;
                     clicked => {

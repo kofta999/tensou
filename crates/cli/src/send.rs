@@ -14,7 +14,10 @@ use std::{
     time::Instant,
 };
 use tensou_core::{config::Config, net::SendType, util};
-use tensou_core::{net::Sender, protocol::TransferObserver};
+use tensou_core::{
+    net::Sender,
+    protocol::{TransferObserver, TransferState},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -75,7 +78,7 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
         }
     }
 
-    let mut config = Config::load_or_create();
+    let mut config = Config::load_or_create()?;
     let mut sender_display_name = config.display_name.clone();
 
     options.apply_transport(&mut config);
@@ -156,7 +159,11 @@ pub async fn run(options: SendOptions) -> anyhow::Result<()> {
             .await
     });
 
-    transfer_handle.await??;
+    match transfer_handle.await?? {
+        TransferState::Completed => {}
+        TransferState::Paused => anyhow::bail!("Transfer paused"),
+        TransferState::Errored(error) => anyhow::bail!("Transfer failed: {error}"),
+    }
 
     progress::display_sender_summary(files_total, total_bytes, start);
 

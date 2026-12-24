@@ -1,7 +1,9 @@
-use crate::protocol::{ChunkHeader, Metadata};
-use crate::util::is_safe_relative_path;
+use crate::{
+    FileId,
+    protocol::{ChunkHeader, Metadata},
+};
 use quinn::{RecvStream, SendStream};
-use std::path::Path;
+use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) async fn send_large_file(
@@ -19,20 +21,11 @@ pub(crate) async fn send_large_file(
 
 pub(crate) async fn send_small_file(
     stream: &mut SendStream,
-    metadata: &Metadata,
+    file_id: FileId,
     data: &[u8],
 ) -> anyhow::Result<()> {
-    let path_bytes = metadata.relative_path.as_bytes();
-    let total_size = std::mem::size_of::<u64>() * 3 + path_bytes.len() + data.len();
-
-    let mut buf = Vec::<u8>::with_capacity(total_size);
-    buf.extend_from_slice(&(path_bytes.len() as u64).to_be_bytes());
-    buf.extend_from_slice(path_bytes);
-    buf.extend_from_slice(&metadata.modified.to_be_bytes());
-    buf.extend_from_slice(&metadata.size.to_be_bytes());
-    buf.extend_from_slice(data);
-
-    stream.write_all(&buf).await?;
+    stream.write_u64(file_id as u64).await?;
+    stream.write_all(data).await?;
 
     Ok(())
 }
@@ -52,21 +45,20 @@ pub(crate) async fn read_large_file(
 
 pub(crate) async fn read_small_file<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
-) -> Result<(String, u64, Vec<u8>), anyhow::Error> {
-    let path_len = stream.read_u64().await? as usize;
-    let mut path_buf = vec![0u8; path_len];
-    stream.read_exact(&mut path_buf).await?;
-    let relative_path = String::from_utf8(path_buf)?;
+    small_files: &HashMap<FileId, Metadata>,
+) -> Result<(Metadata, Vec<u8>), anyhow::Error> {
+    let raw_id = stream.read_u64().await?;
+    let file_id =
+        usize::try_from(raw_id).map_err(|_| anyhow::anyhow!("Invalid small file_id: {raw_id}"))?;
+    let metadata = small_files
+        .get(&file_id)
+        .ok_or_else(|| anyhow::anyhow!("Unknown small file_id: {file_id}"))?
+        .clone();
 
-    if !is_safe_relative_path(Path::new(&relative_path)) {
-        anyhow::bail!("Invalid path")
-    }
-
-    let modified = stream.read_u64().await?;
-
-    let data_len = stream.read_u64().await? as usize;
+    let data_len = usize::try_from(metadata.size)
+        .map_err(|_| anyhow::anyhow!("Small file is too large: {}", metadata.size))?;
     let mut data = vec![0u8; data_len];
     stream.read_exact(&mut data).await?;
 
-    Ok((relative_path, modified, data))
+    Ok((metadata, data))
 }

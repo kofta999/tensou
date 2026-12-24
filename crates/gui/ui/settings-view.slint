@@ -66,7 +66,7 @@ export component SettingsView inherits Rectangle {
                                     } else if (AppData.os_type == "macos") {
                                         @image-url("icons/macos.svg")
                                     } else {
-                                        @image-url("icons/linux.svg")
+                                        @image-url("icons/network.svg")
                                     }
                                 }
                                 width: 24px;
@@ -150,6 +150,33 @@ export component SettingsView inherits Rectangle {
                         padding: 16px;
                         spacing: 16px;
 
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 9px;
+                                height: 9px;
+                                border-radius: 5px;
+                                background: AppData.receiver_status_error ? Theme.error : Theme.success;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Text {
+                                text: AppData.receiver_status;
+                                color: AppData.receiver_status_error ? Theme.error : Theme.text-secondary;
+                                font-size: 12px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.surface-hover;
+                        }
+
                         VerticalLayout {
                             spacing: 10px;
                             VerticalLayout {
@@ -185,9 +212,11 @@ export component SettingsView inherits Rectangle {
 
                         HorizontalLayout {
                             alignment: space-between;
+                            spacing: 10px;
                             VerticalLayout {
                                 alignment: center;
                                 spacing: 2px;
+                                horizontal-stretch: 1;
                                 Text {
                                     text: "Auto Accept Requests";
                                     color: Theme.text-primary;
@@ -196,9 +225,10 @@ export component SettingsView inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: "Auto accept all incoming requests (use with caution)";
-                                    color: Theme.text-secondary;
+                                    text: "Accept all incoming transfers without asking. Anyone on your local network can send you files.";
+                                    color: AppData.auto_accept ? Theme.warning : Theme.text-secondary;
                                     font-size: 11px;
+                                    wrap: word-wrap;
                                 }
                             }
 
@@ -217,20 +247,37 @@ export component SettingsView inherits Rectangle {
                             background: Theme.surface-hover;
                         }
 
-                        HorizontalLayout {
-                            alignment: space-between;
+                        VerticalLayout {
+                            spacing: 6px;
                             Text {
                                 text: "Listening Network Port";
                                 color: Theme.text-primary;
                                 font-size: 13px;
                                 font-weight: 600;
                             }
-
                             Text {
-                                text: AppData.listen_port;
-                                color: Theme.secondary;
-                                font-weight: 800;
-                                font-size: 13px;
+                                text: "UDP port to listen on. Applying restarts the receiver.";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Input {
+                                    horizontal-stretch: 1;
+                                    text <=> AppData.listen_port;
+                                    placeholder: "6967";
+                                    accepted(text) => {
+                                        Logic.update_listen_port(text);
+                                    }
+                                }
+                                ZenButton {
+                                    text: "Apply";
+                                    height: 36px;
+                                    width: 80px;
+                                    clicked => {
+                                        Logic.update_listen_port(AppData.listen_port);
+                                    }
+                                }
                             }
                         }
                     }
@@ -303,70 +350,6 @@ export component SettingsView inherits Rectangle {
                             height: 36px;
                             clicked => {
                                 Logic.change_download_dir();
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Section 4: Theme Appearance
-            VerticalLayout {
-                spacing: 12px;
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-                    Image {
-                        source: @image-url("icons/moon.svg");
-                        width: 14px;
-                        height: 14px;
-                        colorize: Theme.text-secondary;
-                        y: (parent.height - self.height) / 2;
-                    }
-
-                    Text {
-                        text: "Appearance";
-                        font-size: 14px;
-                        font-weight: 700;
-                        color: Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
-                }
-
-                Rectangle {
-                    background: Theme.surface;
-                    border-radius: 12px;
-                    border-width: 1px;
-                    border-color: Theme.surface-hover;
-
-                    VerticalLayout {
-                        padding: 16px;
-
-                        HorizontalLayout {
-                            alignment: space-between;
-                            VerticalLayout {
-                                alignment: center;
-                                spacing: 2px;
-                                Text {
-                                    text: "Color Theme";
-                                    color: Theme.text-primary;
-                                    font-size: 13px;
-                                    font-weight: 600;
-                                }
-
-                                Text {
-                                    text: Theme.is_dark ? "Dark Theme (Sumi-e)" : "Light Theme (Washi)";
-                                    color: Theme.text-secondary;
-                                    font-size: 11px;
-                                }
-                            }
-
-                            ZenToggle {
-                                checked: Theme.is_dark;
-                                toggled(val) => {
-                                    Theme.is_dark = val;
-                                }
-                                y: (parent.height - self.height) / 2;
                             }
                         }
                     }

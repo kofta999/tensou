@@ -8,7 +8,7 @@ export component ProgressBar inherits Rectangle {
 
     height: bar_height;
     background: #0a0a0a; // Deepest void background
-    border-radius: self.height / 2;
+    border-radius: 6px;
     border-width: 1px;
     border-color: Theme.surface-hover;
     clip: true;
@@ -20,10 +20,10 @@ export component ProgressBar inherits Rectangle {
         height: parent.height;
         // Vermillion for sending, Matcha for receiving
         background: is_sender ? Theme.primary : Theme.success;
-        border-radius: self.height / 2;
+        border-radius: 6px;
 
         animate width {
-            duration: 300ms;
+            duration: 100ms;
             easing: ease-out;
         }
     }
@@ -64,20 +64,6 @@ export component DeviceCard inherits Rectangle {
     animate drop-shadow-color { duration: 200ms; }
     animate drop-shadow-blur { duration: 200ms; }
     animate drop-shadow-offset-y { duration: 200ms; }
-
-    /*
-    drop_area := DropArea {
-        width: 100%;
-        height: 100%;
-        can-drop(event) => {
-            return DragAction.copy;
-        }
-        dropped(event) => {
-            Logic.device_send_dropped_file(dev, event.data);
-            return DragAction.copy;
-        }
-    }
-    */
 
     HorizontalLayout {
         padding-left: 16px;
@@ -125,7 +111,7 @@ export component DeviceCard inherits Rectangle {
                 }
 
                 Image {
-                    source: dev.os_type == "linux" ? @image-url("icons/linux.svg") : (dev.os_type == "windows" ? @image-url("icons/windows.svg") : (dev.os_type == "macos" ? @image-url("icons/macos.svg") : @image-url("icons/linux.svg")));
+                    source: dev.os_type == "linux" ? @image-url("icons/linux.svg") : (dev.os_type == "windows" ? @image-url("icons/windows.svg") : (dev.os_type == "macos" ? @image-url("icons/macos.svg") : @image-url("icons/network.svg")));
                     width: 20px; // Scaled up
                     height: 20px; // Scaled up
                     colorize: touch.has-hover ? (Theme.is_dark ? #ffffff : Theme.text-secondary) : Theme.text-secondary;
@@ -199,16 +185,18 @@ export component TabButton inherits Rectangle {
 export component ZenButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
+    in property <bool> enabled: true;
     in property <image> icon: @image-url("");
     in property <bool> has_icon: false;
     callback clicked();
 
     height: 44px;
-    background: primary ? (touch.has-hover ? Theme.primary.mix(#ffffff, 20%) : Theme.primary) : (touch.has-hover ? Theme.surface-hover : Theme.surface);
+    background: !root.enabled ? (primary ? Theme.primary.mix(#000000, 55%) : Theme.surface)
+        : (primary ? (touch.has-hover ? Theme.primary.mix(#ffffff, 20%) : Theme.primary) : (touch.has-hover ? Theme.surface-hover : Theme.surface));
 
     border-radius: 8px;
     border-width: primary ? 0px : 1px;
-    border-color: primary ? transparent : (touch.has-hover ? Theme.secondary : Theme.surface-hover);
+    border-color: !root.enabled ? Theme.surface-hover : (primary ? transparent : (touch.has-hover ? Theme.secondary : Theme.surface-hover));
     clip: true;
 
     animate background { duration: 150ms; }
@@ -222,13 +210,13 @@ export component ZenButton inherits Rectangle {
             source: icon;
             width: 16px;
             height: 16px;
-            colorize: primary ? Theme.text-dark : Theme.text-primary;
+            colorize: !root.enabled ? Theme.text-secondary : (primary ? Theme.text-dark : Theme.text-primary);
             y: (parent.height - self.height) / 2;
         }
 
         Text {
             text: root.text;
-            color: primary ? Theme.text-dark : Theme.text-primary;
+            color: !root.enabled ? Theme.text-secondary : (primary ? Theme.text-dark : Theme.text-primary);
             font-weight: 800;
             font-size: 14px;
             vertical-alignment: center;
@@ -236,9 +224,12 @@ export component ZenButton inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: pointer; // Visual cursor feedback
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default; // Visual cursor feedback
         clicked => {
-            root.clicked();
+            if (root.enabled) {
+                root.clicked();
+            }
         }
     }
 }

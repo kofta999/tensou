@@ -7,9 +7,11 @@ use crate::views::{
     AppData, ClipboardMessage, ConsentRequest, Device, MainWindow, ToastData, Transfer,
 };
 use slint::{ComponentHandle, Model, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tensou_core::discovery::DiscoveryEvent;
 use tensou_core::protocol::TransferError;
+use tensou_core::protocol::TransferState;
 use tokio::sync::mpsc;
 
 /// Background task to process mDNS discovery
@@ -39,10 +41,17 @@ pub fn spawn_discovery(
                     devices.retain(|v| v.device_uuid != discovered_device.device_uuid);
                     devices.push(discovered_device.into());
                 }
-                DiscoveryEvent::DeviceLost(fullname) => {
-                    // Extract display_name from fullname to match lost device
-                    let display_name = fullname.split('.').next().unwrap_or(&fullname);
-                    devices.retain(|v| v.display_name != display_name);
+                DiscoveryEvent::DeviceLost {
+                    fullname,
+                    device_uuid,
+                } => {
+                    if device_uuid.is_empty() {
+                        // Older/broken advertisements may lack a UUID.
+                        let display_name = fullname.split("._").next().unwrap_or(&fullname);
+                        devices.retain(|v| v.display_name != display_name);
+                    } else {
+                        devices.retain(|v| v.device_uuid != device_uuid);
+                    }
                 }
             }
 
@@ -115,6 +124,8 @@ pub fn spawn_transfers(
                             job_name,
                             total_bytes,
                             bytes_done,
+                            files_done,
+                            files_total,
                             cancel_token,
                             local_dir,
                             peer_ip,
@@ -139,6 +150,9 @@ pub fn spawn_transfers(
                                 t.is_paused = is_paused;
                                 t.bytes_done_at_start = bytes_done;
                                 t.bytes_transferred = bytes_done;
+                                t.files_done = files_done;
+                                t.files_total = files_total;
+                                t.status_detail.clear();
                                 t.start_time = std::time::Instant::now();
                                 t.status = TransferStatus::Active;
                             } else {
@@ -150,6 +164,9 @@ pub fn spawn_transfers(
                                     total_bytes,
                                     bytes_transferred: bytes_done,
                                     bytes_done_at_start: bytes_done,
+                                    files_done,
+                                    files_total,
+                                    status_detail: String::new(),
                                     start_time: std::time::Instant::now(),
                                     cancel_token,
                                     local_dir,
@@ -175,61 +192,76 @@ pub fn spawn_transfers(
                             }
                             active_dirty = true;
                         }
-                        GuiEvent::TransferFinished { transfer_id, } => {
-                            if let Some(pos) = transfers.iter().position(|x| x.id == transfer_id) {
-                                let mut completed_t = transfers.remove(pos);
-                                completed_t.bytes_transferred = completed_t.total_bytes;
-                                completed_t.status = TransferStatus::Completed;
-                                show_toast(
-                                    main_window_weak_transfers.clone(),
-                                    format!("Completed: {}", completed_t.job_name),
-                                    ToastType::Success,
-                                );
-                                completed_transfers.push(completed_t);
-                            }
-                            active_dirty = true;
-                            completed_dirty = true;
-                        }
-                        GuiEvent::TransferFailed {
-                            transfer_id,
-                            error,
-                        } => {
-                            if let Some(pos) = transfers.iter().position(|x| x.id == transfer_id) {
-                                if error == TransferError::Cancelled {
-                                    let mut failed_t = transfers.remove(pos);
-                                    failed_t.status = TransferStatus::Cancelled;
-                                    show_toast(
-                                        main_window_weak_transfers.clone(),
-                                        format!("Cancelled: {}", failed_t.job_name),
-                                        ToastType::Error,
-                                    );
-                                    completed_transfers.push(failed_t);
-                                } else if transfers[pos].status == TransferStatus::Paused {
-                                    show_toast(
-                                        main_window_weak_transfers.clone(),
-                                        format!("Paused: {}", transfers[pos].job_name),
-                                        ToastType::Info,
-                                    );
-                                } else if !transfers[pos].is_sender && error == TransferError::ConnectionLoss {
-                                    transfers[pos].status = TransferStatus::Paused;
-                                    show_toast(
-                                        main_window_weak_transfers.clone(),
-                                        format!("Connection suspended. Waiting for sender: {}", transfers[pos].job_name),
-                                        ToastType::Info,
-                                    );
-                                } else {
-                                    let mut failed_t = transfers.remove(pos);
-                                    failed_t.status = TransferStatus::Failed;
-                                    show_toast(
-                                        main_window_weak_transfers.clone(),
-                                        format!("Failed: {}", failed_t.job_name),
-                                        ToastType::Error,
-                                    );
-                                    completed_transfers.push(failed_t);
+                        GuiEvent::FileCompleted { transfer_id } => {
+                            if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id) {
+                                t.files_done += 1;
+                                if t.files_total > 0 {
+                                    t.files_done = t.files_done.min(t.files_total);
                                 }
                             }
                             active_dirty = true;
-                            completed_dirty = true;
+                        },
+                        GuiEvent::TransferOutcome {transfer_id, state} => {
+                            match state {
+                                TransferState::Completed =>  {
+                                    if let Some(pos) = transfers.iter().position(|x| x.id == transfer_id) {
+                                        let mut completed_t = transfers.remove(pos);
+                                        completed_t.bytes_transferred = completed_t.total_bytes;
+                                        if completed_t.files_total > 0 {
+                                            completed_t.files_done = completed_t.files_total;
+                                        }
+                                        completed_t.status_detail.clear();
+                                        completed_t.status = TransferStatus::Completed;
+                                        show_toast(
+                                            main_window_weak_transfers.clone(),
+                                            format!("Completed: {}", completed_t.job_name),
+                                            ToastType::Success,
+                                        );
+                                        completed_transfers.push(completed_t);
+                                    }
+                                    active_dirty = true;
+                                    completed_dirty = true;
+                                }
+                                TransferState::Paused => {
+                                    if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id) {
+                                        t.status = TransferStatus::Paused;
+                                        show_toast(
+                                            main_window_weak_transfers.clone(),
+                                            format!("Paused: {}", t.job_name),
+                                            ToastType::Info,
+                                        );
+                                    }
+                                    active_dirty = true;
+                                },
+                                TransferState::Errored(error) =>  {
+                                    let detail = crate::state::transfer_error_detail(&error);
+                                    if let Some(pos) = transfers.iter().position(|x| x.id == transfer_id) {
+                                        if error == TransferError::Cancelled {
+                                            let mut failed_t = transfers.remove(pos);
+                                            failed_t.status = TransferStatus::Cancelled;
+                                            failed_t.status_detail.clear();
+                                            show_toast(
+                                                main_window_weak_transfers.clone(),
+                                                format!("Cancelled: {}", failed_t.job_name),
+                                                ToastType::Info,
+                                            );
+                                            completed_transfers.push(failed_t);
+                                        } else {
+                                            let mut failed_t = transfers.remove(pos);
+                                            failed_t.status = TransferStatus::Failed;
+                                            failed_t.status_detail = detail.clone();
+                                            show_toast(
+                                                main_window_weak_transfers.clone(),
+                                                format!("Failed: {} ({detail})", failed_t.job_name),
+                                                ToastType::Error,
+                                            );
+                                            completed_transfers.push(failed_t);
+                                        }
+                                    }
+                                    active_dirty = true;
+                                    completed_dirty = true;
+                                },
+                            }
                         }
                         GuiEvent::TextReceived {
                             job_name,
@@ -288,9 +320,11 @@ pub fn spawn_transfers(
                             }
                             active_dirty = true;
                         }
-                        GuiEvent::TransferPaused { transfer_id } => {
-                            if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id) {
-                                t.status = TransferStatus::Paused;
+                        GuiEvent::TransferPausing { transfer_id } => {
+                            if let Some(t) = transfers.iter_mut().find(|x| x.id == transfer_id)
+                                && t.status == TransferStatus::Active
+                            {
+                                t.status = TransferStatus::Pausing;
                             }
                             active_dirty = true;
                         }
@@ -299,6 +333,33 @@ pub fn spawn_transfers(
                                 t.status = TransferStatus::Resuming;
                             }
                             active_dirty = true;
+                        }
+                        GuiEvent::ReceiverError(message) => {
+                            let ui_message = message.clone();
+                            let _ = main_window_weak_transfers.upgrade_in_event_loop(move |ui| {
+                                let app_data = ui.global::<AppData>();
+                                app_data.set_receiver_status_error(true);
+                                app_data.set_receiver_status(ui_message.into());
+                            });
+                            show_toast(
+                                main_window_weak_transfers.clone(),
+                                message,
+                                ToastType::Error,
+                            );
+                        }
+                        GuiEvent::ReceiverStatus { message, is_error } => {
+                            let _ = main_window_weak_transfers.upgrade_in_event_loop(move |ui| {
+                                let app_data = ui.global::<AppData>();
+                                app_data.set_receiver_status_error(is_error);
+                                app_data.set_receiver_status(message.into());
+                            });
+                        }
+                        GuiEvent::OperationError(message) => {
+                            show_toast(
+                                main_window_weak_transfers.clone(),
+                                message,
+                                ToastType::Error,
+                            );
                         }
                     }
                 }
@@ -319,10 +380,17 @@ pub fn spawn_transfers(
                                     let total_mb = t.total_bytes as f64 / 1_048_576.0;
                                     let remaining = t.total_bytes.saturating_sub(display_bytes);
 
-                                    let progress = if t.total_bytes > 0 {
+                                    let raw_progress = if t.total_bytes > 0 {
                                         (display_bytes as f32 / t.total_bytes as f32).min(1.0)
                                     } else {
                                         0.0
+                                    };
+                                    // Hold at 99% until every file is finished so the bar
+                                    // does not sit at 100% while the tiny-file tail drains.
+                                    let progress = if t.files_total > 0 && t.files_done < t.files_total {
+                                        raw_progress.min(0.99)
+                                    } else {
+                                        raw_progress
                                     };
 
                                     let elapsed = t.start_time.elapsed().as_secs_f64();
@@ -331,6 +399,7 @@ pub fn spawn_transfers(
                                         TransferStatus::Reconnecting { attempt } => {
                                             format!("Reconnecting ({})", attempt)
                                         }
+                                        TransferStatus::Pausing => "Pausing...".to_string(),
                                         TransferStatus::Paused => "Paused".to_string(),
                                         TransferStatus::Resuming => "Resuming...".to_string(),
                                         _ => {
@@ -338,12 +407,28 @@ pub fn spawn_transfers(
                                                 let speed = new_bytes as f64 / elapsed;
                                                 let speed_mb = speed / 1_048_576.0;
                                                 let eta = remaining as f64 / speed;
-                                                format!("{:.1} MB/s | ETA: {:.0}s", speed_mb, eta)
+                                                format!(
+                                                    "{:.1} MB/s | ETA: {}",
+                                                    speed_mb,
+                                                    format_duration(eta)
+                                                )
                                             } else {
                                                 "Waiting...".to_string()
                                             }
                                         }
                                     };
+
+                                    let (pause_button_text, pause_button_enabled, is_paused) =
+                                        match &t.status {
+                                            TransferStatus::Pausing => {
+                                                ("Pausing...", false, false)
+                                            }
+                                            TransferStatus::Paused => ("Resume", true, true),
+                                            TransferStatus::Resuming => {
+                                                ("Resuming...", false, false)
+                                            }
+                                            _ => ("Pause", true, false),
+                                        };
 
                                     let bytes_label = if t.bytes_done_at_start > 0 {
                                         format!("{:.1} / {:.1} MB (+{:.1} MB resumed)",
@@ -352,6 +437,15 @@ pub fn spawn_transfers(
                                     } else {
                                         format!("{:.1} / {:.1} MB", trans_mb, total_mb)
                                     };
+                                    let files_label = if t.files_total > 0 {
+                                        format!(
+                                            "{} / {} files",
+                                            t.files_done.min(t.files_total),
+                                            t.files_total
+                                        )
+                                    } else {
+                                        String::new()
+                                    };
 
                                     Transfer {
                                         id: t.id.clone().into(),
@@ -359,8 +453,13 @@ pub fn spawn_transfers(
                                         job_name: t.job_name.clone().into(),
                                         total_bytes: format!("{:.1} MB", total_mb).into(),
                                         bytes_transferred: bytes_label.into(),
+                                        files_progress: files_label.into(),
                                         progress,
                                         speed_eta: speed_eta.into(),
+                                        status_detail: "".into(),
+                                        pause_button_text: pause_button_text.into(),
+                                        pause_button_enabled,
+                                        is_paused,
                                         timestamp: t.timestamp.clone().into(),
                                         peer_name: t.peer_name.clone().into(),
                                     }
@@ -382,8 +481,13 @@ pub fn spawn_transfers(
                                         job_name: t.job_name.clone().into(),
                                         total_bytes: format!("{:.1} MB", total_mb).into(),
                                         bytes_transferred: format!("{:.1} MB", total_mb).into(),
+                                        files_progress: "".into(),
                                         progress: 1.0,
                                         speed_eta: t.status.to_string().into(),
+                                        status_detail: t.status_detail.clone().into(),
+                                        pause_button_text: "Pause".into(),
+                                        pause_button_enabled: false,
+                                        is_paused: false,
                                         timestamp: t.timestamp.clone().into(),
                                         peer_name: t.peer_name.clone().into(),
                                     }
@@ -430,7 +534,7 @@ pub fn spawn_transfers(
                                     transfer_id: id.into(),
                                     peer_ip: ip.clone().into(),
                                     device_name: sender.display_name.into(),
-                                    device_os: sender.os_type.into(),
+                                    device_os: crate::state::normalize_os_type(&sender.os_type).into(),
                                     job_name: name.into(),
                                 };
                                 ui.global::<AppData>().set_consent_request(consent_req);
@@ -448,19 +552,37 @@ pub fn rc_model_from_vec<T: Clone + 'static>(v: Vec<T>) -> slint::ModelRc<T> {
     slint::ModelRc::new(vec_model)
 }
 
-fn show_toast(ui_weak: Weak<MainWindow>, message: String, toast_type: ToastType) {
+fn format_duration(seconds: f64) -> String {
+    let secs = seconds.max(0.0).round() as u64;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+static TOAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn show_toast(ui_weak: Weak<MainWindow>, message: String, toast_type: ToastType) {
+    let generation = TOAST_GENERATION.fetch_add(1, Ordering::Relaxed) as i32;
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         let toast = ui.global::<ToastData>();
         toast.set_message(message.into());
         toast.set_toast_type(toast_type);
+        toast.set_generation(generation);
         toast.set_show(true);
     });
 
     let ui_weak_clone = ui_weak.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let _ = ui_weak_clone.upgrade_in_event_loop(|ui| {
-            ui.global::<ToastData>().set_show(false);
+        let _ = ui_weak_clone.upgrade_in_event_loop(move |ui| {
+            let toast = ui.global::<ToastData>();
+            if toast.get_generation() == generation {
+                toast.set_show(false);
+            }
         });
     });
 }

@@ -67,6 +67,25 @@ pub fn get_top_level_prefix<'a>(
     }
 }
 
+fn file_matches_metadata(path: &Path, metadata: &Metadata) -> bool {
+    let Ok(local) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !local.is_file() {
+        return false;
+    }
+    if metadata.size == 0 {
+        return local.len() == 0;
+    }
+    let local_mtime = local
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    local.len() == metadata.size && local_mtime == metadata.modified
+}
+
 fn rewrite_relative_path(metadata: &mut Metadata, unique_mappings: &HashMap<String, String>) {
     for (original_target, unique_target) in unique_mappings {
         if metadata.relative_path == *original_target {
@@ -85,15 +104,27 @@ fn rewrite_relative_path(metadata: &mut Metadata, unique_mappings: &HashMap<Stri
     }
 }
 
+pub struct ParsedManifest {
+    pub instructions: Vec<JobInstruction>,
+    pub staging: Arc<TransferStaging>,
+    pub small_files_state: State,
+    pub small_files: HashMap<FileId, Metadata>,
+    pub unique_mappings: HashMap<String, String>,
+}
+
 pub fn parse(
     manifest: Manifest,
     downloads_dir: &Path,
     transfer_mode: TransferMode,
-) -> anyhow::Result<(Vec<JobInstruction>, Arc<TransferStaging>, State)> {
+    is_resume: bool,
+    existing_unique_mappings: Option<HashMap<String, String>>,
+) -> anyhow::Result<ParsedManifest> {
     let mut instructions = Vec::new();
-    let unique_mappings = get_unique_paths(&manifest, downloads_dir, transfer_mode);
+    let unique_mappings = existing_unique_mappings
+        .unwrap_or_else(|| get_unique_paths(&manifest, downloads_dir, transfer_mode));
     let top_level_prefix = get_top_level_prefix(&manifest, &unique_mappings);
     let mut small_files_state = BitVec::<u8, Lsb0>::with_capacity(manifest.small_files.len());
+    let mut small_files = HashMap::with_capacity(manifest.small_files.len());
 
     let staging = Arc::new(TransferStaging::new(
         downloads_dir.to_path_buf(),
@@ -109,28 +140,29 @@ pub fn parse(
 
         let final_path = &staging.final_path(&metadata.relative_path);
 
-        let should_skip = match transfer_mode {
-            TransferMode::Unique => final_path.exists(),
-            TransferMode::Overwrite => false,
-            TransferMode::Sync => std::fs::metadata(final_path).is_ok_and(|local_meta| {
-                let local_mtime = local_meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                local_meta.len() == metadata.size && local_mtime == metadata.modified
-            }),
+        let should_skip = if is_resume {
+            // A resumed transfer should keep files that already completed on the
+            // previous attempt, regardless of the configured overwrite policy.
+            file_matches_metadata(final_path, &metadata)
+        } else {
+            match transfer_mode {
+                TransferMode::Unique => final_path.exists(),
+                TransferMode::Overwrite => false,
+                TransferMode::Sync => file_matches_metadata(final_path, &metadata),
+            }
         };
 
         if metadata.size == 0 && !should_skip {
             staging.create_file_destination_dir(&metadata.relative_path)?;
             std::fs::File::create(final_path)?;
             small_files_state.push(true);
-            continue;
+        } else {
+            small_files_state.push(should_skip);
         }
 
-        small_files_state.push(should_skip);
+        if small_files.insert(metadata.file_id, metadata).is_some() {
+            bail!("Duplicate small file_id")
+        }
     }
 
     for mut metadata in manifest.large_files.into_iter() {
@@ -147,6 +179,19 @@ pub fn parse(
         //     metadata.relative_path,
         //     transfer_mode
         // );
+
+        if is_resume {
+            let mut instruction = JobInstruction::new(metadata);
+            let state_path = staging.state_path(&instruction.metadata.relative_path);
+            instruction.load_state_from_disk(&state_path, final_path, true)?;
+            if !instruction.is_resumed && file_matches_metadata(final_path, &instruction.metadata) {
+                instruction.state.0.fill(true);
+                instruction.remaining_bytes = 0;
+                instruction.is_resumed = true;
+            }
+            instructions.push(instruction);
+            continue;
+        }
 
         match transfer_mode {
             TransferMode::Unique => {
@@ -245,13 +290,23 @@ pub fn parse(
         }
     }
 
-    Ok((instructions, staging, State(small_files_state)))
+    Ok(ParsedManifest {
+        instructions,
+        staging,
+        small_files_state: State(small_files_state),
+        small_files,
+        unique_mappings,
+    })
 }
 
 pub type SendSessionMap = HashMap<FileId, Arc<SendSession>>;
 pub type SmallFileMap = HashMap<FileId, PathBuf>;
 
 pub fn build(paths: &[PathBuf]) -> anyhow::Result<(Manifest, SendSessionMap, SmallFileMap)> {
+    if paths.is_empty() {
+        bail!("No files or folders selected.");
+    }
+
     let mut large_files = Vec::new();
     let mut small_files = Vec::new();
     let mut sessions = HashMap::new();

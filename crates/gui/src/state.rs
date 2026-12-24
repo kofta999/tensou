@@ -5,7 +5,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tensou_core::discovery::DiscoveredDevice;
-use tensou_core::protocol::{SenderInfo, TransferConsentHandler, TransferError, TransferObserver};
+use tensou_core::protocol::{
+    SenderInfo, TransferConsentHandler, TransferError, TransferObserver, TransferState,
+};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +34,26 @@ impl From<usize> for GuiScreen {
 impl From<GuiScreen> for usize {
     fn from(val: GuiScreen) -> Self {
         val as usize
+    }
+}
+
+pub fn transfer_error_detail(error: &TransferError) -> String {
+    match error {
+        TransferError::Cancelled => "Cancelled by you".to_string(),
+        TransferError::Rejected => "Declined by the receiver".to_string(),
+        TransferError::ConnectionLoss => "Connection lost".to_string(),
+        TransferError::DiskFull => "Not enough disk space on the receiver".to_string(),
+        TransferError::Other(message) if message.trim().is_empty() => "Transfer failed".to_string(),
+        TransferError::Other(message) => message.clone(),
+    }
+}
+
+pub fn normalize_os_type(os_type: &str) -> &'static str {
+    match os_type.trim().to_ascii_lowercase().as_str() {
+        "linux" => "linux",
+        "windows" | "win32" => "windows",
+        "macos" | "darwin" | "mac" | "osx" => "macos",
+        _ => "unknown",
     }
 }
 
@@ -63,7 +85,7 @@ impl From<DiscoveredDevice> for GuiDevice {
         Self {
             display_name: value.display_name,
             device_uuid: value.device_uuid,
-            os_type: value.os_type,
+            os_type: normalize_os_type(&value.os_type).to_string(),
             initials,
             ip: ip.to_string(),
             port,
@@ -74,6 +96,7 @@ impl From<DiscoveredDevice> for GuiDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferStatus {
     Active,
+    Pausing,
     Paused,
     Resuming,
     Reconnecting { attempt: u32 },
@@ -86,6 +109,7 @@ impl std::fmt::Display for TransferStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Active => write!(f, "Active"),
+            Self::Pausing => write!(f, "Pausing..."),
             Self::Paused => write!(f, "Paused"),
             Self::Resuming => write!(f, "Resuming..."),
             Self::Reconnecting { attempt } => write!(f, "Reconnecting ({})", attempt),
@@ -105,6 +129,9 @@ pub struct GuiTransfer {
     pub total_bytes: u64,
     pub bytes_transferred: u64,
     pub bytes_done_at_start: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub status_detail: String,
     pub start_time: Instant,
     pub cancel_token: CancellationToken,
     pub local_dir: std::path::PathBuf,
@@ -115,6 +142,11 @@ pub struct GuiTransfer {
     pub peer_addr: SocketAddr,
 }
 
+pub enum ConfigChange {
+    ReloadDiscovery,
+    RestartReceiver,
+}
+
 pub enum GuiEvent {
     TransferStarted {
         transfer_id: String,
@@ -123,6 +155,8 @@ pub enum GuiEvent {
         job_name: String,
         total_bytes: u64,
         bytes_done: u64,
+        files_done: u64,
+        files_total: u64,
         cancel_token: CancellationToken,
         local_dir: std::path::PathBuf,
         peer_ip: String,
@@ -133,12 +167,12 @@ pub enum GuiEvent {
         transfer_id: String,
         bytes: u64,
     },
-    TransferFinished {
+    FileCompleted {
         transfer_id: String,
     },
-    TransferFailed {
+    TransferOutcome {
         transfer_id: String,
-        error: TransferError,
+        state: TransferState,
     },
     IncomingConsentRequest {
         transfer_id: String,
@@ -158,12 +192,18 @@ pub enum GuiEvent {
     TransferReconnected {
         transfer_id: String,
     },
-    TransferPaused {
+    TransferPausing {
         transfer_id: String,
     },
     TransferResuming {
         transfer_id: String,
     },
+    ReceiverError(String),
+    ReceiverStatus {
+        message: String,
+        is_error: bool,
+    },
+    OperationError(String),
 }
 
 pub struct GuiTransferObserver {
@@ -180,7 +220,8 @@ impl TransferObserver for GuiTransferObserver {
         total_bytes: u64,
         bytes_done: u64,
         job_name: &str,
-        _total_files: u64,
+        total_files: u64,
+        files_done: u64,
         cancel_token: CancellationToken,
     ) {
         let _ = self.tx.send(GuiEvent::TransferStarted {
@@ -190,6 +231,8 @@ impl TransferObserver for GuiTransferObserver {
             job_name: job_name.to_string(),
             total_bytes,
             bytes_done,
+            files_done,
+            files_total: total_files,
             cancel_token,
             local_dir: self.target_dir.clone(),
             peer_ip: peer.ip().to_string(),
@@ -205,16 +248,16 @@ impl TransferObserver for GuiTransferObserver {
         });
     }
 
-    fn on_transfer_complete(&self, transfer_id: Uuid) {
-        let _ = self.tx.send(GuiEvent::TransferFinished {
+    fn on_file_complete(&self, transfer_id: Uuid, _file_name: &str) {
+        let _ = self.tx.send(GuiEvent::FileCompleted {
             transfer_id: transfer_id.to_string(),
         });
     }
 
-    fn on_transfer_failed(&self, transfer_id: Uuid, error: &TransferError) {
-        let _ = self.tx.send(GuiEvent::TransferFailed {
+    fn on_transfer_finished(&self, transfer_id: Uuid, state: TransferState) {
+        let _ = self.tx.send(GuiEvent::TransferOutcome {
             transfer_id: transfer_id.to_string(),
-            error: error.clone(),
+            state,
         });
     }
 

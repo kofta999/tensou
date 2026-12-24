@@ -3,6 +3,7 @@ use crate::{
     net::recv::session::Receiver,
     protocol::{
         self, TransferError, TransferMode, TransferObserver, TransferPayload, TransferRequest,
+        TransferState,
     },
 };
 use std::{collections::HashMap, path::Path, sync::Arc};
@@ -13,6 +14,12 @@ use uuid::Uuid;
 pub enum AcceptResult {
     File(Receiver),
     Text,
+}
+
+pub(super) struct AcceptOptions {
+    pub(super) mode: TransferMode,
+    pub(super) is_resume: bool,
+    pub(super) existing_unique_mappings: Option<HashMap<String, String>>,
 }
 
 pub(super) struct PendingTransfer {
@@ -64,8 +71,13 @@ impl PendingTransfer {
         observer: Arc<dyn TransferObserver>,
         transfer_id: Uuid,
         cancel_token: CancellationToken,
-        mode: TransferMode,
+        options: AcceptOptions,
     ) -> anyhow::Result<AcceptResult> {
+        let AcceptOptions {
+            mode,
+            is_resume,
+            existing_unique_mappings,
+        } = options;
         match self.request.payload {
             TransferPayload::Files(manifest) => {
                 let job_name = manifest.job_name.clone();
@@ -74,11 +86,23 @@ impl PendingTransfer {
                 let small_full_size: u64 = small_sizes.iter().sum();
 
                 let target_dir_clone = target_dir.to_path_buf();
-                let (instructions, staging, small_files_state) =
-                    tokio::task::spawn_blocking(move || {
-                        protocol::manifest::parse(manifest, &target_dir_clone, mode)
-                    })
-                    .await??;
+                let parsed = tokio::task::spawn_blocking(move || {
+                    protocol::manifest::parse(
+                        manifest,
+                        &target_dir_clone,
+                        mode,
+                        is_resume,
+                        existing_unique_mappings,
+                    )
+                })
+                .await??;
+                let protocol::manifest::ParsedManifest {
+                    instructions,
+                    staging,
+                    small_files_state,
+                    small_files,
+                    unique_mappings,
+                } = parsed;
 
                 staging.clone().prepare_destination(&instructions).await?;
 
@@ -104,13 +128,24 @@ impl PendingTransfer {
                     );
                 let total_remaining_size = large_remaining_size + small_remaining_size;
                 let total_full_size = large_full_size + small_full_size;
+                let small_files_done =
+                    small_files_state.0.iter().filter(|done| **done).count() as u64;
+                let large_files_done = instructions
+                    .iter()
+                    .filter(|instruction| instruction.state.0.all())
+                    .count() as u64;
+                let files_done = small_files_done + large_files_done;
 
                 if !Self::is_space_available(total_remaining_size, target_dir).await {
                     let _ = staging.cleanup();
                     let _ = self.send_stream.write_u8(0).await;
                     let _ = self.send_stream.finish();
-                    self.connection
-                        .close(TransferError::DiskFull.to_code().into(), b"DiskFull");
+                    self.connection.close(
+                        TransferState::Errored(TransferError::DiskFull)
+                            .to_code()
+                            .into(),
+                        b"DiskFull",
+                    );
                     return Err(TransferError::DiskFull.into());
                 }
 
@@ -142,8 +177,11 @@ impl PendingTransfer {
                     job_name,
                     transfer_id,
                     sessions: Arc::new(sessions),
+                    small_files: Arc::new(small_files),
                     staging: staging.clone(),
                     total_files,
+                    files_done,
+                    unique_mappings,
                 }))
             }
             TransferPayload::Text(content) => {
@@ -162,8 +200,12 @@ impl PendingTransfer {
     pub async fn reject(mut self) -> anyhow::Result<()> {
         self.send_stream.write_u8(0).await?;
         self.send_stream.finish()?;
-        self.connection
-            .close(TransferError::Rejected.to_code().into(), b"");
+        self.connection.close(
+            TransferState::Errored(TransferError::Rejected)
+                .to_code()
+                .into(),
+            b"",
+        );
         Ok(())
     }
 }

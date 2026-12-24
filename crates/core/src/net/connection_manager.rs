@@ -92,8 +92,8 @@ impl ConnectionManager {
         self.connection.close(code.into(), reason);
     }
 
-    pub async fn wait_until_closed(&self) {
-        self.connection.closed().await;
+    pub async fn wait_until_closed(&self) -> quinn::ConnectionError {
+        self.connection.closed().await
     }
 
     pub fn connection(&self) -> quinn::Connection {
@@ -105,6 +105,7 @@ impl ConnectionManager {
     }
 
     fn configure_client() -> anyhow::Result<ClientConfig> {
+        #[allow(deprecated)]
         let rustls_config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(SkipServerVerification::new())
