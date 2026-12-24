@@ -139,6 +139,9 @@ impl Default for Config {
 impl Config {
     /// Returns the standard system path for Tensou's config (e.g., ~/.config/tensou/config.toml)
     pub fn config_path() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("TENSOU_CONFIG_PATH") {
+            return Some(PathBuf::from(path));
+        }
         dirs::config_dir().map(|path| path.join("tensou").join("config.toml"))
     }
 
