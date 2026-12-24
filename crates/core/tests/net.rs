@@ -270,18 +270,21 @@ async fn test_unique_mode_small_file_does_not_overwrite_existing() -> anyhow::Re
 /// and do not resend files that already completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_pause_resume_unique_small_files_keep_renamed_path() -> anyhow::Result<()> {
-    use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64, Ordering};
 
     let source_dir = tempdir()?;
     let dest_dir = tempdir()?;
     let job_name = "unique_small_resume";
     let job_dir = source_dir.path().join(job_name);
     std::fs::create_dir_all(&job_dir)?;
-    let file_count = 120usize;
+    // Exceeds the QUIC receive window so the sender cannot finish all small
+    // files before the receiver reports its first persisted file.
+    let file_size = 60 * 1024usize;
+    let file_count = 600usize;
     for i in 0..file_count {
         std::fs::write(
             job_dir.join(format!("small_{i}.bin")),
-            vec![0x61u8 + (i % 20) as u8; 4096],
+            vec![0x61u8 + (i % 20) as u8; file_size],
         )?;
     }
 
@@ -289,47 +292,58 @@ async fn test_pause_resume_unique_small_files_keep_renamed_path() -> anyhow::Res
     std::fs::create_dir_all(&existing_dir)?;
     std::fs::write(existing_dir.join("original.txt"), b"keep me")?;
 
+    let transfer_id = Uuid::new_v4();
+    let cancel = CancellationToken::new();
+    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let completed_files = Arc::new(AtomicU64::new(0));
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (addr, server_handle) = spawn_daemon(
-        make_config(dest_dir.path(), false),
-        Arc::new(AutoAccept),
-        Arc::new(SignalObserver { done_tx }),
-    )
-    .await;
 
-    struct PauseAfterFirstFile {
+    struct PauseOnReceiverFileComplete {
         cancel: CancellationToken,
         is_paused: Arc<StdAtomicBool>,
         paused: StdAtomicBool,
+        completed_files: Arc<AtomicU64>,
+        done_tx: tokio::sync::mpsc::UnboundedSender<TransferState>,
     }
-    impl TransferObserver for PauseAfterFirstFile {
+    impl TransferObserver for PauseOnReceiverFileComplete {
         fn on_file_complete(&self, _id: Uuid, _path: &str) {
+            self.completed_files.fetch_add(1, Ordering::Relaxed);
             if !self.paused.swap(true, Ordering::Relaxed) {
                 self.is_paused.store(true, Ordering::Relaxed);
                 self.cancel.cancel();
             }
         }
+        fn on_transfer_finished(&self, _transfer_id: Uuid, state: TransferState) {
+            let _ = self.done_tx.send(state);
+        }
     }
 
-    let transfer_id = Uuid::new_v4();
-    let cancel = CancellationToken::new();
-    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), false),
+        Arc::new(AutoAccept),
+        Arc::new(PauseOnReceiverFileComplete {
+            cancel: cancel.clone(),
+            is_paused: is_paused.clone(),
+            paused: StdAtomicBool::new(false),
+            completed_files: completed_files.clone(),
+            done_tx,
+        }),
+    )
+    .await;
+
     let mut client = Sender::connect(
         addr,
         SendType::Files(std::slice::from_ref(&job_dir)),
         make_sender_info(),
-        cancel.clone(),
+        cancel,
         transfer_id,
     )
     .await?
     .unwrap();
-    let observer = Arc::new(PauseAfterFirstFile {
-        cancel,
-        is_paused: is_paused.clone(),
-        paused: StdAtomicBool::new(false),
-    });
     assert_eq!(
-        client.process_chunks(observer, is_paused).await?,
+        client
+            .process_chunks(Arc::new(TestObserver {}), is_paused)
+            .await?,
         TransferState::Paused
     );
 
@@ -337,6 +351,12 @@ async fn test_pause_resume_unique_small_files_keep_renamed_path() -> anyhow::Res
         .await?
         .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
     assert_eq!(paused_event, TransferState::Paused);
+
+    let first_completed = completed_files.load(Ordering::Relaxed);
+    assert!(
+        first_completed > 0,
+        "receiver should persist at least one small file before pausing"
+    );
 
     let mut resumed = Sender::connect(
         addr,
@@ -349,8 +369,8 @@ async fn test_pause_resume_unique_small_files_keep_renamed_path() -> anyhow::Res
     .unwrap();
     let resumed_files = resumed.get_files_done();
     assert!(
-        resumed_files > 0,
-        "renamed small files completed before pause should be skipped on resume"
+        resumed_files >= first_completed,
+        "renamed small files completed before pause should be skipped on resume          (completed on first attempt: {first_completed}, skipped on resume: {resumed_files})"
     );
     assert_eq!(
         resumed
@@ -372,7 +392,7 @@ async fn test_pause_resume_unique_small_files_keep_renamed_path() -> anyhow::Res
         let dest = received_job.join(format!("small_{i}.bin"));
         assert_eq!(
             std::fs::read(&dest)?,
-            vec![0x61u8 + (i % 20) as u8; 4096],
+            vec![0x61u8 + (i % 20) as u8; file_size],
             "missing or wrong resumed small file {}",
             dest.display()
         );
