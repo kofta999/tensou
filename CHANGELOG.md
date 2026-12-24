@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3](https://github.com/kofta999/tensou/compare/tensou-v0.3.2...tensou-v0.3.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **core:** allow overriding config path for cross-platform tests ([6c86402](https://github.com/kofta999/tensou/commit/6c86402c86ca27dcaca91399245f3a51a027a9b8))
+
 ## [0.3.2](https://github.com/kofta999/tensou/compare/tensou-v0.3.1...tensou-v0.3.2) (2026-12-24)
 
 
