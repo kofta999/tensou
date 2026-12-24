@@ -299,6 +299,13 @@ pub fn parse(
     })
 }
 
+fn path_to_protocol_string(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub type SendSessionMap = HashMap<FileId, Arc<SendSession>>;
 pub type SmallFileMap = HashMap<FileId, PathBuf>;
 
@@ -344,7 +351,7 @@ pub fn build(paths: &[PathBuf]) -> anyhow::Result<(Manifest, SendSessionMap, Sma
             let metadata = Metadata {
                 file_id: file_id_counter,
                 chunk_size: crate::transport().chunk_size as u64,
-                relative_path: path.strip_prefix(parent)?.to_string_lossy().into_owned(),
+                relative_path: path_to_protocol_string(path.strip_prefix(parent)?),
                 size: fs_metadata.len(),
                 modified: fs_metadata
                     .modified()?

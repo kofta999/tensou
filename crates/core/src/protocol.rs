@@ -386,6 +386,7 @@ mod tests {
             .collect();
         assert!(paths.contains(&expected_a.as_str()));
         assert!(paths.contains(&expected_b.as_str()));
+        assert!(paths.iter().all(|path| !path.contains('\\')));
     }
 
     /// Verifies that paths containing traversal components like `..` are explicitly rejected.
