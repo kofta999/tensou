@@ -80,6 +80,16 @@ async fn wait_for_receiver(
     }
 }
 
+fn set_modified(path: &std::path::Path, modified: std::time::SystemTime) -> anyhow::Result<()> {
+    // Windows requires a handle with write-attribute access; opening read-only
+    // makes SetFileTime fail with "Access is denied".
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(modified)?;
+    Ok(())
+}
+
 fn make_config(dest: &std::path::Path, overwrite: bool) -> Arc<Mutex<Config>> {
     let mode = if overwrite {
         tensou_core::protocol::TransferMode::Overwrite
@@ -764,10 +774,8 @@ async fn test_small_files_mtime_and_integrity() -> anyhow::Result<()> {
     let mtime1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_650_000_000);
     let mtime2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-    let f1 = std::fs::File::open(&file1_path)?;
-    f1.set_modified(mtime1)?;
-    let f2 = std::fs::File::open(&file2_path)?;
-    f2.set_modified(mtime2)?;
+    set_modified(&file1_path, mtime1)?;
+    set_modified(&file2_path, mtime2)?;
 
     let (addr, server_handle) = spawn_daemon(
         make_config(dest_dir.path(), true),
@@ -835,7 +843,7 @@ async fn test_mixed_small_and_large_files_state_indexing() -> anyhow::Result<()>
     let dest_large2 = dest_dir.path().join("2_large.bin");
     std::fs::copy(&large2_path, &dest_large2)?;
     let src_mtime = std::fs::metadata(&large2_path)?.modified()?;
-    std::fs::File::open(&dest_large2)?.set_modified(src_mtime)?;
+    set_modified(&dest_large2, src_mtime)?;
 
     let config = Arc::new(Mutex::new(Config {
         target_dir: dest_dir.path().to_path_buf(),
@@ -951,7 +959,7 @@ async fn test_immediate_sync_completion_no_deadlock() -> anyhow::Result<()> {
         let dst = dest_dir.path().join(name);
         std::fs::copy(src, &dst)?;
         let mtime = std::fs::metadata(src)?.modified()?;
-        std::fs::File::open(&dst)?.set_modified(mtime)?;
+        set_modified(&dst, mtime)?;
     }
 
     let config = Arc::new(Mutex::new(Config {
@@ -1149,7 +1157,10 @@ async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
     for i in 0..40 {
         std::fs::write(job_dir.join(format!("small_{i}.bin")), vec![0x31u8; 4096])?;
     }
-    for i in 0..20 {
+    // Keep more chunks than the sender's concurrency window so pausing at 6 MiB
+    // deterministically leaves unsent work instead of having every chunk
+    // already in flight.
+    for i in 0..40 {
         std::fs::write(
             job_dir.join(format!("medium_{i}.bin")),
             vec![0x52u8; 256 * 1024],
@@ -1256,7 +1267,7 @@ async fn test_overwrite_pause_resume_folder_continues() -> anyhow::Result<()> {
     assert!(received_job.join("large_0.bin").exists());
     assert!(received_job.join("large_1.bin").exists());
     assert!(received_job.join("small_39.bin").exists());
-    assert!(received_job.join("medium_19.bin").exists());
+    assert!(received_job.join("medium_39.bin").exists());
 
     server_handle.abort();
     Ok(())

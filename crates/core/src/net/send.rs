@@ -303,6 +303,11 @@ impl Sender {
                     return Ok(state);
                 }
                 Ok(()) => {
+                    if let Some(mut stream) = held_small_stream.take()
+                        && let Err(e) = stream.finish()
+                    {
+                        tracing::warn!("Sender: failed to finish small-file stream: {e}");
+                    }
                     tracing::info!("Sender: stream_chunks completed successfully, breaking loop");
                     break;
                 }
@@ -636,7 +641,10 @@ impl Sender {
         if cancel_token.is_cancelled() {
             return Ok(false);
         }
-        sender.finish()?;
+        // Keep the stream open until the full transfer completes. It doubles as
+        // a control stream whose reset carries durable pause/cancel state to
+        // the receiver even when interruption happens during the large-file
+        // phase.
         Ok(true)
     }
 }

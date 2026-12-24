@@ -55,6 +55,14 @@ impl Receiver {
                 } => res?
             }
         }
+
+        // The sender keeps the small-file stream open until the whole transfer
+        // finishes. A clean FIN means the large-file phase also completed;
+        // a RESET delivers the sender's pause/cancel state.
+        let mut trailing = [0u8; 1];
+        if reader.read(&mut trailing).await? != 0 {
+            anyhow::bail!("Unexpected data after end of small-files stream");
+        }
         Ok(())
     }
 
