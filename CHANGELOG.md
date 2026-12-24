@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2](https://github.com/kofta999/tensou/compare/tensou-v0.3.1...tensou-v0.3.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **core:** make pause signaling reliable on Windows and fix test mtime handles ([f31812b](https://github.com/kofta999/tensou/commit/f31812b8b8f6ba9a9366853fbddb3b0ed764ea0b))
+
 ## [0.3.1](https://github.com/kofta999/tensou/compare/tensou-v0.3.0...tensou-v0.3.1) (2026-12-24)
 
 
