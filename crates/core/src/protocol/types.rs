@@ -167,6 +167,19 @@ impl JobInstruction {
                     u64::from_le_bytes(bytes[8..STATE_HEADER_LEN].try_into().unwrap());
 
                 if saved_size == self.metadata.size && saved_modified == self.metadata.modified {
+                    // Without the partial file, chunks marked done in the state
+                    // would be skipped and leave holes in the preallocated file.
+                    let part_file_path = state_file_path.with_extension("part");
+                    if !part_file_path.exists() {
+                        tracing::warn!(
+                            "Discarding state {:?}: partial file {:?} is missing",
+                            state_file_path,
+                            part_file_path
+                        );
+                        let _ = fs::remove_file(state_file_path);
+                        return Ok(());
+                    }
+
                     let mut bitvec: BitVec<u8, Lsb0> =
                         BitVec::from_vec(bytes[STATE_HEADER_LEN..].to_vec());
                     let expected_len = self.state.0.len();

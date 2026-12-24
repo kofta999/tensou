@@ -222,6 +222,166 @@ async fn test_unique_naming_transfer() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies unique mode renames colliding small files instead of overwriting
+/// existing destination files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_unique_mode_small_file_does_not_overwrite_existing() -> anyhow::Result<()> {
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let source_path = source_dir.path().join("note.bin");
+    let new_content = b"new small file content";
+    std::fs::write(&source_path, new_content)?;
+
+    let existing_path = dest_dir.path().join("note.bin");
+    let old_content = b"existing destination content";
+    std::fs::write(&existing_path, old_content)?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), false),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&source_path)),
+        make_sender_info(),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+    )
+    .await?
+    .unwrap();
+    client
+        .process_chunks(Arc::new(TestObserver {}), Arc::new(AtomicBool::new(false)))
+        .await?;
+    wait_for_receiver(&mut done_rx).await?;
+
+    assert_eq!(std::fs::read(&existing_path)?, old_content);
+    let renamed_path = dest_dir.path().join("note (1).bin");
+    assert_eq!(std::fs::read(&renamed_path)?, new_content);
+
+    server_handle.abort();
+    Ok(())
+}
+
+/// Verifies resumed Unique-mode transfers remember receiver-renamed small files
+/// and do not resend files that already completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_pause_resume_unique_small_files_keep_renamed_path() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering};
+
+    let source_dir = tempdir()?;
+    let dest_dir = tempdir()?;
+    let job_name = "unique_small_resume";
+    let job_dir = source_dir.path().join(job_name);
+    std::fs::create_dir_all(&job_dir)?;
+    let file_count = 120usize;
+    for i in 0..file_count {
+        std::fs::write(
+            job_dir.join(format!("small_{i}.bin")),
+            vec![0x61u8 + (i % 20) as u8; 4096],
+        )?;
+    }
+
+    let existing_dir = dest_dir.path().join(job_name);
+    std::fs::create_dir_all(&existing_dir)?;
+    std::fs::write(existing_dir.join("original.txt"), b"keep me")?;
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server_handle) = spawn_daemon(
+        make_config(dest_dir.path(), false),
+        Arc::new(AutoAccept),
+        Arc::new(SignalObserver { done_tx }),
+    )
+    .await;
+
+    struct PauseAfterFirstFile {
+        cancel: CancellationToken,
+        is_paused: Arc<StdAtomicBool>,
+        paused: StdAtomicBool,
+    }
+    impl TransferObserver for PauseAfterFirstFile {
+        fn on_file_complete(&self, _id: Uuid, _path: &str) {
+            if !self.paused.swap(true, Ordering::Relaxed) {
+                self.is_paused.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    let transfer_id = Uuid::new_v4();
+    let cancel = CancellationToken::new();
+    let is_paused = Arc::new(StdAtomicBool::new(false));
+    let mut client = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        cancel.clone(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let observer = Arc::new(PauseAfterFirstFile {
+        cancel,
+        is_paused: is_paused.clone(),
+        paused: StdAtomicBool::new(false),
+    });
+    assert_eq!(
+        client.process_chunks(observer, is_paused).await?,
+        TransferState::Paused
+    );
+
+    let paused_event = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Receiver channel closed during pause"))?;
+    assert_eq!(paused_event, TransferState::Paused);
+
+    let mut resumed = Sender::connect(
+        addr,
+        SendType::Files(std::slice::from_ref(&job_dir)),
+        make_sender_info(),
+        CancellationToken::new(),
+        transfer_id,
+    )
+    .await?
+    .unwrap();
+    let resumed_files = resumed.get_files_done();
+    assert!(
+        resumed_files > 0,
+        "renamed small files completed before pause should be skipped on resume"
+    );
+    assert_eq!(
+        resumed
+            .process_chunks(
+                Arc::new(TestObserver {}),
+                Arc::new(StdAtomicBool::new(false)),
+            )
+            .await?,
+        TransferState::Completed
+    );
+    wait_for_receiver(&mut done_rx).await?;
+
+    assert_eq!(
+        std::fs::read(existing_dir.join("original.txt"))?,
+        b"keep me"
+    );
+    let received_job = dest_dir.path().join(format!("{job_name} (1)"));
+    for i in 0..file_count {
+        let dest = received_job.join(format!("small_{i}.bin"));
+        assert_eq!(
+            std::fs::read(&dest)?,
+            vec![0x61u8 + (i % 20) as u8; 4096],
+            "missing or wrong resumed small file {}",
+            dest.display()
+        );
+    }
+
+    server_handle.abort();
+    Ok(())
+}
+
 /// Verifies that a transfer is rejected properly by the receiver consent handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_transfer_rejected() -> anyhow::Result<()> {

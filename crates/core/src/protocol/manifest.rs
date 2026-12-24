@@ -108,6 +108,7 @@ pub struct ParsedManifest {
     pub instructions: Vec<JobInstruction>,
     pub staging: Arc<TransferStaging>,
     pub small_files_state: State,
+    pub small_files: HashMap<FileId, Metadata>,
     pub unique_mappings: HashMap<String, String>,
 }
 
@@ -123,6 +124,7 @@ pub fn parse(
         .unwrap_or_else(|| get_unique_paths(&manifest, downloads_dir, transfer_mode));
     let top_level_prefix = get_top_level_prefix(&manifest, &unique_mappings);
     let mut small_files_state = BitVec::<u8, Lsb0>::with_capacity(manifest.small_files.len());
+    let mut small_files = HashMap::with_capacity(manifest.small_files.len());
 
     let staging = Arc::new(TransferStaging::new(
         downloads_dir.to_path_buf(),
@@ -154,10 +156,13 @@ pub fn parse(
             staging.create_file_destination_dir(&metadata.relative_path)?;
             std::fs::File::create(final_path)?;
             small_files_state.push(true);
-            continue;
+        } else {
+            small_files_state.push(should_skip);
         }
 
-        small_files_state.push(should_skip);
+        if small_files.insert(metadata.file_id, metadata).is_some() {
+            bail!("Duplicate small file_id")
+        }
     }
 
     for mut metadata in manifest.large_files.into_iter() {
@@ -289,6 +294,7 @@ pub fn parse(
         instructions,
         staging,
         small_files_state: State(small_files_state),
+        small_files,
         unique_mappings,
     })
 }

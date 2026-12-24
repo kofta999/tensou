@@ -185,6 +185,7 @@ mod tests {
         bv.set(0, true);
         let state_file = dir.path().join("resume.state");
         std::fs::write(&state_file, make_state_bytes(8, 123, bv.as_raw_slice())).unwrap();
+        std::fs::write(dir.path().join("resume.part"), vec![0u8; 8]).unwrap();
 
         let final_file = dir.path().join("resume.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
@@ -194,6 +195,33 @@ mod tests {
         assert!(ins.state.0[0]);
         assert!(!ins.state.0[1]);
         assert_eq!(ins.remaining_bytes, 4);
+    }
+
+    /// Verifies a state file without its matching partial file is discarded.
+    #[test]
+    fn job_instruction_load_state_missing_part_discards_state() {
+        let dir = tempdir().unwrap();
+        let m = Metadata {
+            file_id: 0,
+            relative_path: "missing.part.bin".into(),
+            size: 8,
+            chunk_size: 4,
+            modified: 123,
+        };
+        let mut ins = JobInstruction::new(m);
+        let state_file = dir.path().join("missing.part.state");
+        let mut bv = bitvec![u8, Lsb0; 0; 2];
+        bv.set(0, true);
+        std::fs::write(&state_file, make_state_bytes(8, 123, bv.as_raw_slice())).unwrap();
+
+        let final_file = dir.path().join("missing.part.bin");
+        ins.load_state_from_disk(&state_file, &final_file, true)
+            .unwrap();
+
+        assert!(!ins.is_resumed);
+        assert!(ins.state.0.not_any());
+        assert_eq!(ins.remaining_bytes, 8);
+        assert!(!state_file.exists());
     }
 
     /// Verifies that load_state_from_disk handles empty/truncated state files without panicking.
@@ -224,6 +252,7 @@ mod tests {
         let mut ins = JobInstruction::new(m.clone());
         let state_file = dir.path().join("truncated_payload.state");
         std::fs::write(&state_file, make_state_bytes(16, 0, &[])).unwrap();
+        std::fs::write(dir.path().join("truncated_payload.part"), vec![0u8; 16]).unwrap();
         let final_file = dir.path().join("truncated_payload.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
             .unwrap();
@@ -235,6 +264,7 @@ mod tests {
         let mut ins = JobInstruction::new(m);
         let state_file = dir.path().join("truncated.state");
         std::fs::write(&state_file, make_state_bytes(16, 0, &[0b0000_0001])).unwrap(); // Lsb0 order: bit 0 is true, others false
+        std::fs::write(dir.path().join("truncated.part"), vec![0u8; 16]).unwrap();
         let final_file = dir.path().join("truncated.final");
         ins.load_state_from_disk(&state_file, &final_file, false)
             .unwrap();

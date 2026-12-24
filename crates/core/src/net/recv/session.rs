@@ -2,7 +2,7 @@ use crate::{
     FileId,
     disk::{ReceiveSession, SmallFilePayload, TransferStaging},
     net::error,
-    protocol::{TransferError, TransferObserver, TransferState, wire},
+    protocol::{Metadata, TransferError, TransferObserver, TransferState, wire},
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::io::AsyncReadExt;
@@ -16,6 +16,7 @@ pub struct Receiver {
     pub(super) job_name: String,
     pub(super) transfer_id: Uuid,
     pub(super) sessions: Arc<HashMap<FileId, Arc<ReceiveSession>>>,
+    pub(super) small_files: Arc<HashMap<FileId, Metadata>>,
     pub(super) staging: Arc<TransferStaging>,
     pub(super) total_files: u64,
     pub(super) files_done: u64,
@@ -26,6 +27,7 @@ impl Receiver {
     async fn read_small_files_from_stream<R: tokio::io::AsyncRead + Unpin>(
         reader: &mut R,
         file_count: u64,
+        small_files: &HashMap<FileId, Metadata>,
         tx: std::sync::mpsc::SyncSender<SmallFilePayload>,
         cancel_token: CancellationToken,
     ) -> anyhow::Result<()> {
@@ -36,12 +38,12 @@ impl Receiver {
                 }
 
                 res = async {
-                    let (relative_path, modified, data) = wire::read_small_file(reader).await?;
+                    let (metadata, data) = wire::read_small_file(reader, small_files).await?;
 
                     if tx
                         .send(SmallFilePayload {
-                            relative_path,
-                            modified,
+                            relative_path: metadata.relative_path,
+                            modified: metadata.modified,
                             data,
                         })
                         .is_err()
@@ -59,6 +61,7 @@ impl Receiver {
     async fn process_small_files(
         mut recv: quinn::RecvStream,
         staging: Arc<TransferStaging>,
+        small_files: Arc<HashMap<FileId, Metadata>>,
         transfer_id: Uuid,
         cancel_token: CancellationToken,
         observer: Arc<dyn TransferObserver>,
@@ -84,17 +87,22 @@ impl Receiver {
             crate::disk::write_small_files_to_disk(rx, staging, observer, transfer_id)
         });
 
-        let net_res =
-            Self::read_small_files_from_stream(&mut reader, file_count, tx.clone(), cancel_token)
-                .await
-                .map_err(|e| {
-                    if error::is_interrupted_stream_error(&e) {
-                        let context = format!("Small-file stream interrupted: {e}");
-                        error::interrupted_stream_error(e, context)
-                    } else {
-                        e
-                    }
-                });
+        let net_res = Self::read_small_files_from_stream(
+            &mut reader,
+            file_count,
+            &small_files,
+            tx.clone(),
+            cancel_token,
+        )
+        .await
+        .map_err(|e| {
+            if error::is_interrupted_stream_error(&e) {
+                let context = format!("Small-file stream interrupted: {e}");
+                error::interrupted_stream_error(e, context)
+            } else {
+                e
+            }
+        });
         drop(tx);
 
         let disk_res = tokio::task::spawn_blocking(move || {
@@ -117,11 +125,13 @@ impl Receiver {
     ) -> anyhow::Result<()> {
         let small_recv = self.connection.accept_uni().await?;
         let staging = self.staging.clone();
+        let small_files = self.small_files.clone();
         let connection = self.connection.clone();
 
         let small_fut = Self::process_small_files(
             small_recv,
             staging.clone(),
+            small_files,
             self.transfer_id,
             cancel_token.clone(),
             observer.clone(),

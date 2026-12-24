@@ -628,7 +628,7 @@ impl Sender {
             let task = res?;
             let file_name = task.metadata.relative_path.as_str();
 
-            wire::send_small_file(sender, &task.metadata, &task.data).await?;
+            wire::send_small_file(sender, task.metadata.file_id, &task.data).await?;
 
             observer.on_file_complete(transfer_id, file_name);
             observer.on_chunk_transferred(transfer_id, task.metadata.size);

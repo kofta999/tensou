@@ -100,6 +100,7 @@ impl PendingTransfer {
                     instructions,
                     staging,
                     small_files_state,
+                    small_files,
                     unique_mappings,
                 } = parsed;
 
@@ -176,6 +177,7 @@ impl PendingTransfer {
                     job_name,
                     transfer_id,
                     sessions: Arc::new(sessions),
+                    small_files: Arc::new(small_files),
                     staging: staging.clone(),
                     total_files,
                     files_done,
