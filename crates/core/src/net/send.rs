@@ -12,6 +12,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -201,10 +202,38 @@ impl Sender {
         }
     }
 
+    /// Sends the interruption state via a reliable stream reset before closing.
+    ///
+    /// A `CONNECTION_CLOSE` frame is treated as congestion-controlled while
+    /// stream data is pending and is not retransmitted once `close()` stops
+    /// the connection timers, so it can be dropped silently. A stream reset is
+    /// retransmitted until acknowledged, giving the receiver a durable signal
+    /// even when the close frame is later lost.
+    async fn close_interrupted_transfer(
+        &self,
+        state: &TransferState,
+        held_small_stream: Option<quinn::SendStream>,
+    ) {
+        if let Some(mut stream) = held_small_stream
+            && stream.reset(state.to_code().into()).is_ok()
+        {
+            // Wait until the peer has observed the reset (or stopped the
+            // stream itself) so the close frame no longer races pending data.
+            if tokio::time::timeout(Duration::from_secs(5), stream.stopped())
+                .await
+                .is_err()
+            {
+                tracing::debug!("Sender: timed out waiting for reset acknowledgement");
+            }
+        }
+        self.close_with_state(state);
+    }
+
     async fn transfer_once(
         &mut self,
         observer: &Arc<dyn TransferObserver>,
         is_paused: &Arc<AtomicBool>,
+        held_small_stream: &mut Option<quinn::SendStream>,
     ) -> anyhow::Result<()> {
         let small_done = Arc::new(AtomicBool::new(false));
         let small_stream = self.open_small_stream().await?;
@@ -220,10 +249,19 @@ impl Sender {
 
         let small_fut = async move {
             if let Some((stream, targets)) = small_stream {
-                Self::stream_small_files_on(stream, targets, cancel_token, transfer_id, observer_c)
-                    .await?;
+                let (stream, finished) = Self::stream_small_files_on(
+                    stream,
+                    targets,
+                    cancel_token,
+                    transfer_id,
+                    observer_c,
+                )
+                .await?;
+                *held_small_stream = Some(stream);
+                small_done_c.store(finished, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                small_done_c.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            small_done_c.store(true, std::sync::atomic::Ordering::Relaxed);
             anyhow::Ok(())
         };
 
@@ -250,11 +288,18 @@ impl Sender {
         tracing::info!("Sender: starting process_chunks loop");
         loop {
             tracing::info!("Sender: starting concurrent small + large transfer");
+            // Keep the small-file stream alive so an interrupted transfer can
+            // reset it with the terminal state before closing the connection.
+            let mut held_small_stream = None;
 
-            match self.transfer_once(&observer, &is_paused).await {
+            match self
+                .transfer_once(&observer, &is_paused, &mut held_small_stream)
+                .await
+            {
                 Ok(()) if self.cancel_token.is_cancelled() => {
                     let state = Self::interrupted_state(&is_paused);
-                    self.close_with_state(&state);
+                    self.close_interrupted_transfer(&state, held_small_stream)
+                        .await;
                     return Ok(state);
                 }
                 Ok(()) => {
@@ -264,7 +309,8 @@ impl Sender {
                 Err(e) if self.cancel_token.is_cancelled() => {
                     tracing::debug!("Sender: interrupted by cancellation: {e:?}");
                     let state = Self::interrupted_state(&is_paused);
-                    self.close_with_state(&state);
+                    self.close_interrupted_transfer(&state, held_small_stream)
+                        .await;
                     return Ok(state);
                 }
                 Err(e)
@@ -281,7 +327,8 @@ impl Sender {
                     if let Err(reconnect_err) = self.reconnect_and_resync(&observer).await {
                         if self.cancel_token.is_cancelled() {
                             let state = Self::interrupted_state(&is_paused);
-                            self.close_with_state(&state);
+                            self.close_interrupted_transfer(&state, held_small_stream)
+                                .await;
                             return Ok(state);
                         }
                         return Err(reconnect_err);
@@ -349,15 +396,22 @@ impl Sender {
         cancel_token: CancellationToken,
         transfer_id: Uuid,
         observer: Arc<dyn TransferObserver>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(quinn::SendStream, bool)> {
         let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<SmallFileSendTask>>(
             crate::transport().small_file_channel_capacity,
         );
-        crate::disk::spawn_parallel_small_file_readers(targets, cancel_token, tx);
+        crate::disk::spawn_parallel_small_file_readers(targets, cancel_token.clone(), tx);
 
-        Self::write_small_files_to_stream(&mut sender, rx, &observer, transfer_id).await?;
+        let finished = Self::write_small_files_to_stream(
+            &mut sender,
+            rx,
+            &cancel_token,
+            &observer,
+            transfer_id,
+        )
+        .await?;
 
-        Ok(())
+        Ok((sender, finished))
     }
 
     /// Inner dispatch: sends chunk count header, then slides a fixed-size JoinSet window.
@@ -566,9 +620,10 @@ impl Sender {
     async fn write_small_files_to_stream(
         sender: &mut quinn::SendStream,
         mut rx: tokio::sync::mpsc::Receiver<anyhow::Result<SmallFileSendTask>>,
+        cancel_token: &CancellationToken,
         observer: &Arc<dyn TransferObserver>,
         transfer_id: Uuid,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         while let Some(res) = rx.recv().await {
             let task = res?;
             let file_name = task.metadata.relative_path.as_str();
@@ -578,7 +633,10 @@ impl Sender {
             observer.on_file_complete(transfer_id, file_name);
             observer.on_chunk_transferred(transfer_id, task.metadata.size);
         }
+        if cancel_token.is_cancelled() {
+            return Ok(false);
+        }
         sender.finish()?;
-        Ok(())
+        Ok(true)
     }
 }

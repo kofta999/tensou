@@ -66,8 +66,8 @@ impl Receiver {
         let file_count = recv.read_u64().await.map_err(|e| {
             let err = anyhow::Error::from(e);
             if error::is_interrupted_stream_error(&err) {
-                anyhow::Error::new(TransferError::ConnectionLoss)
-                    .context(format!("Small-file stream interrupted: {err}"))
+                let context = format!("Small-file stream interrupted: {err}");
+                error::interrupted_stream_error(err, context)
             } else {
                 err
             }
@@ -89,8 +89,8 @@ impl Receiver {
                 .await
                 .map_err(|e| {
                     if error::is_interrupted_stream_error(&e) {
-                        anyhow::Error::new(TransferError::ConnectionLoss)
-                            .context(format!("Small-file stream interrupted: {e}"))
+                        let context = format!("Small-file stream interrupted: {e}");
+                        error::interrupted_stream_error(e, context)
                     } else {
                         e
                     }
@@ -191,9 +191,8 @@ impl Receiver {
                         {
                             Ok(chunk) => chunk,
                             Err(e) if error::is_interrupted_stream_error(&e) => {
-                                let err = anyhow::Error::new(TransferError::ConnectionLoss);
-                                return Err(err
-                                    .context(format!("Chunk stream interrupted: {e}")));
+                                let context = format!("Chunk stream interrupted: {e}");
+                                return Err(error::interrupted_stream_error(e, context));
                             }
                             Err(e) => return Err(e),
                         };

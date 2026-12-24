@@ -35,6 +35,66 @@ fn transfer_state_from_application_close(app_close: &quinn::ApplicationClose) ->
     TransferState::from_code(code).unwrap_or(TransferState::Errored(TransferError::ConnectionLoss))
 }
 
+fn read_reset_code(cause: &(dyn std::error::Error + 'static)) -> Option<u32> {
+    let code = if let Some(read_err) = cause.downcast_ref::<quinn::ReadError>() {
+        match read_err {
+            quinn::ReadError::Reset(code) => Some(*code),
+            _ => None,
+        }
+    } else if let Some(read_exact_err) = cause.downcast_ref::<quinn::ReadExactError>() {
+        match read_exact_err {
+            quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code)) => Some(*code),
+            _ => None,
+        }
+    } else if let Some(read_to_end_err) = cause.downcast_ref::<quinn::ReadToEndError>() {
+        match read_to_end_err {
+            quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)) => Some(*code),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(code) = code {
+        return Some(u64::from(code) as u32);
+    }
+
+    // `tokio`'s `AsyncReadExt` helpers surface Quinn errors as `io::Error`
+    // wrapping the original error, and standard error sources do not expose
+    // that inner error to `anyhow`'s chain walker.
+    if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+        && let Some(inner) = io_err.get_ref()
+        && let Some(code) = read_reset_code(inner)
+    {
+        return Some(code);
+    }
+    cause.source().and_then(read_reset_code)
+}
+
+fn transfer_state_from_reset_code(code: u32) -> TransferState {
+    match TransferState::from_code(code) {
+        // A reset stream never represents a successful transfer.
+        Some(TransferState::Completed) | None => {
+            TransferState::Errored(TransferError::ConnectionLoss)
+        }
+        Some(state) => state,
+    }
+}
+
+/// Preserves the peer's interruption reason (for example `Paused` or
+/// `Cancelled`) when a stream was explicitly reset, while still treating
+/// truncated or otherwise broken streams as connection loss.
+pub(crate) fn interrupted_stream_error(
+    err: anyhow::Error,
+    context: impl Into<String>,
+) -> anyhow::Error {
+    let context = context.into();
+    if err.chain().any(|cause| read_reset_code(cause).is_some()) {
+        err.context(context)
+    } else {
+        anyhow::Error::new(TransferError::ConnectionLoss).context(context)
+    }
+}
+
 /// Returns whether an error came from a chunk stream being truncated or
 /// interrupted (for example the sender pausing mid-chunk), rather than from
 /// corrupt or malformed data.
@@ -83,6 +143,10 @@ pub fn classify_transfer_state(err: &anyhow::Error) -> TransferState {
         // Preserve already-typed transfer errors.
         if let Some(te) = cause.downcast_ref::<TransferError>() {
             return TransferState::Errored(te.clone());
+        }
+
+        if let Some(reset_code) = read_reset_code(cause) {
+            return transfer_state_from_reset_code(reset_code);
         }
 
         if let Some(ce) = as_quinn_connection_error(cause) {
@@ -320,6 +384,65 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    #[test]
+    fn reset_stream_codes_map_to_transfer_states() {
+        let reset = |code: u32| -> anyhow::Error {
+            quinn::ReadError::Reset(quinn::VarInt::from_u32(code)).into()
+        };
+
+        assert_eq!(classify_transfer_state(&reset(6)), TransferState::Paused);
+        assert_eq!(
+            classify_transfer_state(&reset(1)),
+            TransferState::Errored(TransferError::Cancelled)
+        );
+        assert_eq!(
+            classify_transfer_state(&reset(5)),
+            TransferState::Errored(TransferError::DiskFull)
+        );
+        // Code 0 is a successful connection close, not a valid stream reset reason.
+        assert_eq!(
+            classify_transfer_state(&reset(0)),
+            TransferState::Errored(TransferError::ConnectionLoss)
+        );
+        assert_eq!(
+            classify_transfer_state(&reset(99)),
+            TransferState::Errored(TransferError::ConnectionLoss)
+        );
+
+        let wrapped_exact: anyhow::Error =
+            quinn::ReadExactError::ReadError(quinn::ReadError::Reset(quinn::VarInt::from_u32(6)))
+                .into();
+        assert_eq!(
+            classify_transfer_state(&wrapped_exact),
+            TransferState::Paused
+        );
+
+        let wrapped_to_end: anyhow::Error =
+            quinn::ReadToEndError::Read(quinn::ReadError::Reset(quinn::VarInt::from_u32(1))).into();
+        assert_eq!(
+            classify_transfer_state(&wrapped_to_end),
+            TransferState::Errored(TransferError::Cancelled)
+        );
+
+        let io_wrapped: anyhow::Error = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            quinn::ReadError::Reset(quinn::VarInt::from_u32(6)),
+        )
+        .into();
+        assert_eq!(classify_transfer_state(&io_wrapped), TransferState::Paused);
+
+        let preserved = interrupted_stream_error(io_wrapped, "Small-file stream interrupted");
+        assert_eq!(classify_transfer_state(&preserved), TransferState::Paused);
+
+        let truncated: anyhow::Error =
+            io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of file").into();
+        let normalized = interrupted_stream_error(truncated, "Small-file stream interrupted");
+        assert_eq!(
+            classify_transfer_state(&normalized),
+            TransferState::Errored(TransferError::ConnectionLoss)
+        );
     }
 
     #[test]
